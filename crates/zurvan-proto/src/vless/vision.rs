@@ -10,6 +10,38 @@ use zurvan_tls::TlsDirectBypass;
 
 pub const FLOW_XTLS_RPRX_VISION: &str = "xtls-rprx-vision";
 
+const TLS13_SUPPORTED_VERSIONS_EXT: [u8; 6] = [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04];
+
+pub fn is_complete_tls_app_data_record(buf: &[u8]) -> bool {
+    let mut i = if buf.len() >= 6
+        && buf[0] == 0x14
+        && buf[1] == 0x03
+        && buf[2] == 0x03
+        && buf[3] == 0x00
+        && buf[4] == 0x01
+        && buf[5] == 0x01
+    {
+        6
+    } else {
+        0
+    };
+    if i >= buf.len() {
+        return false;
+    }
+    while i < buf.len() {
+        if i + 5 > buf.len() || buf[i] != 0x17 || buf[i + 1] != 0x03 || buf[i + 2] != 0x03 {
+            return false;
+        }
+        let rec_len = usize::from(u16::from_be_bytes([buf[i + 3], buf[i + 4]]));
+        i += 5;
+        if i + rec_len > buf.len() {
+            return false;
+        }
+        i += rec_len;
+    }
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum VisionCommand {
@@ -105,6 +137,8 @@ pub struct VisionStream<S> {
     tx_pos: usize,
 
     rx_direct: bool,
+    rx_tls13_detected: bool,
+    rx_packets_inspected: u8,
     rx_uuid_checked: bool,
     rx_header: [u8; 5],
     rx_header_pos: usize,
@@ -128,6 +162,8 @@ impl<S> VisionStream<S> {
             tx_buf: Vec::new(),
             tx_pos: 0,
             rx_direct: false,
+            rx_tls13_detected: false,
+            rx_packets_inspected: 0,
             rx_uuid_checked: false,
             rx_header: [0; 5],
             rx_header_pos: 0,
@@ -171,6 +207,16 @@ impl<S: AsyncRead + Unpin> AsyncRead for VisionStream<S> {
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Ready(Ok(())) => {
                         let n = sub.filled().len();
+                        if !this.rx_tls13_detected && this.rx_packets_inspected < 8 && n > 0 {
+                            this.rx_packets_inspected = this.rx_packets_inspected.saturating_add(1);
+                            if sub
+                                .filled()
+                                .windows(TLS13_SUPPORTED_VERSIONS_EXT.len())
+                                .any(|w| w == TLS13_SUPPORTED_VERSIONS_EXT)
+                            {
+                                this.rx_tls13_detected = true;
+                            }
+                        }
                         buf.advance(n);
                         this.rx_content_rem -= n;
                         return Poll::Ready(Ok(()));
@@ -311,12 +357,20 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
 
         let cmd = match tls_state {
             InnerTlsState::ApplicationData => {
-                this.tx_direct = true;
-                if this.tls_bypass.is_some() {
-                    this.tx_pending_tls_direct = true;
-                    VisionCommand::PaddingDirect
+                if !is_complete_tls_app_data_record(&buf[..chunk_len]) && this.tx_blocks_padded < 6
+                {
+                    VisionCommand::PaddingContinue
                 } else {
-                    VisionCommand::PaddingEnd
+                    this.tx_direct = true;
+                    if this.tls_bypass.is_some()
+                        && this.rx_tls13_detected
+                        && is_complete_tls_app_data_record(&buf[..chunk_len])
+                    {
+                        this.tx_pending_tls_direct = true;
+                        VisionCommand::PaddingDirect
+                    } else {
+                        VisionCommand::PaddingEnd
+                    }
                 }
             }
             InnerTlsState::Handshake if this.tx_blocks_padded < 6 => VisionCommand::PaddingContinue,
@@ -418,5 +472,69 @@ impl<S: ProxyStream> ProxyStream for VisionStream<S> {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[test]
+    fn complete_tls_app_data_record_checks_boundaries() {
+        let complete = [0x17, 0x03, 0x03, 0x00, 0x03, 1, 2, 3];
+        assert!(is_complete_tls_app_data_record(&complete));
+
+        let truncated = [0x17, 0x03, 0x03, 0x00, 0x05, 1, 2, 3];
+        assert!(!is_complete_tls_app_data_record(&truncated));
+
+        let ccs_and_complete = [
+            0x14, 0x03, 0x03, 0x00, 0x01, 0x01, 0x17, 0x03, 0x03, 0x00, 0x02, 9, 8,
+        ];
+        assert!(is_complete_tls_app_data_record(&ccs_and_complete));
+
+        let ccs_and_truncated = [
+            0x14, 0x03, 0x03, 0x00, 0x01, 0x01, 0x17, 0x03, 0x03, 0x00, 0x04, 9, 8,
+        ];
+        assert!(!is_complete_tls_app_data_record(&ccs_and_truncated));
+    }
+
+    #[tokio::test]
+    async fn vision_gates_padding_direct_on_inner_tls13_and_complete_record() {
+        let uuid = [0x42_u8; 16];
+        let bypass = TlsDirectBypass::default();
+        let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+        let mut vc = VisionStream::new(c_io, uuid).with_tls_bypass(bypass.clone());
+        let mut vs = VisionStream::new(s_io, uuid);
+
+        let tls12_sh = [0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00];
+        vs.write_all(&tls12_sh).await.unwrap();
+        vs.flush().await.unwrap();
+        let mut got = [0_u8; 9];
+        vc.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, tls12_sh);
+
+        let app = [0x17, 0x03, 0x03, 0x00, 0x04, b't', b'e', b's', b't'];
+        vc.write_all(&app).await.unwrap();
+        vc.flush().await.unwrap();
+        assert!(!bypass.is_tx_direct());
+
+        let bypass13 = TlsDirectBypass::default();
+        let (c_io2, s_io2) = tokio::io::duplex(64 * 1024);
+        let mut vc2 = VisionStream::new(c_io2, uuid).with_tls_bypass(bypass13.clone());
+        let mut vs2 = VisionStream::new(s_io2, uuid);
+
+        let mut tls13_sh = vec![0x16, 0x03, 0x03, 0x00, 0x0a, 0x02, 0x00, 0x00, 0x06];
+        tls13_sh.extend_from_slice(&TLS13_SUPPORTED_VERSIONS_EXT);
+        vs2.write_all(&tls13_sh).await.unwrap();
+        vs2.flush().await.unwrap();
+        let mut got2 = vec![0_u8; tls13_sh.len()];
+        vc2.read_exact(&mut got2).await.unwrap();
+        assert_eq!(got2, tls13_sh);
+
+        vc2.write_all(&app).await.unwrap();
+        vc2.flush().await.unwrap();
+        assert!(bypass13.is_tx_direct());
     }
 }

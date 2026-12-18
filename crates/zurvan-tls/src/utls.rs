@@ -622,10 +622,32 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsClientStream<S> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let this = &mut *self;
+        while !this.wire_write_buf.is_empty() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.wire_write_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero flushing UtlsClientStream",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    let _ = this.wire_write_buf.split_to(n);
+                }
+            }
+        }
+        this.pending_write_plain = 0;
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.as_mut().poll_flush(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -1435,5 +1457,40 @@ mod tests {
         c2.read_exact(&mut resp2).await.unwrap();
         assert_eq!(&resp2, b"resumd");
         resumed_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn utls_transfers_multi_record_bulk_payload() {
+        let (cert, key) = generate_self_signed_pem(vec!["bulk.zurvan.test".to_owned()]).unwrap();
+        let ck = load_certified_key_from_pem(&cert, &key).unwrap();
+        let resolver = SniCertResolver::new(Some(ck), HashMap::new());
+        let server = Arc::new(TlsServer::new(resolver, TlsServerOptions::default()).unwrap());
+
+        let total = 200 * 1024;
+        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+
+        let (client_io, server_io) = tokio::io::duplex(8 * 1024);
+        let srv = Arc::clone(&server);
+        let srv_task = tokio::spawn(async move {
+            let mut s = srv.accept(server_io).await.unwrap();
+            let mut req = [0_u8; 16];
+            s.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req, b"GET /bulk HTTP/1");
+            s.write_all(&payload).await.unwrap();
+            s.flush().await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+
+        let utls = UtlsClient::new(UtlsClientOptions::default());
+        let mut c = utls.connect(client_io, "bulk.zurvan.test").await.unwrap();
+        c.write_all(b"GET /bulk HTTP/1").await.unwrap();
+        c.flush().await.unwrap();
+
+        let mut received = Vec::with_capacity(total);
+        c.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received.len(), expected.len());
+        assert_eq!(received, expected);
+        srv_task.await.unwrap();
     }
 }

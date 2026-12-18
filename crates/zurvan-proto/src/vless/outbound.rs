@@ -315,7 +315,10 @@ impl VlessOutbound {
             "VLESS dial_tcp timings"
         );
 
-        if flow == "xtls-rprx-vision" {
+        if matches!(
+            flow.as_str(),
+            "xtls-rprx-vision" | "xtls-rprx-vision-udp443"
+        ) {
             write_vless_request(&mut transport_stream, &req).await?;
             let vless_stream = VlessClientStream::new(transport_stream);
             let mut vision = VisionStream::new(vless_stream, self.config.uuid);
@@ -608,6 +611,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessClientStream<S> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.as_mut().poll_flush(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
