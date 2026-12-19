@@ -33,6 +33,8 @@ pub struct HealthInfo {
     pub active_connections: usize,
     pub dynamic_users: usize,
     pub generation: u64,
+    #[serde(default)]
+    pub online_users: std::collections::BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Default)]
@@ -243,6 +245,18 @@ impl ControlPlane {
         &self.metrics
     }
 
+    pub fn online_users(&self) -> std::collections::BTreeMap<String, usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        for sess in self.tracker.list_sessions() {
+            if let Some(uid) = sess.meta.user_id.as_deref() {
+                if !uid.is_empty() {
+                    *counts.entry(uid.to_owned()).or_insert(0) += 1;
+                }
+            }
+        }
+        counts
+    }
+
     pub fn health(&self) -> HealthInfo {
         let generation = self.engine.as_ref().map_or(0, |e| e.snapshot().generation);
         HealthInfo {
@@ -252,6 +266,7 @@ impl ControlPlane {
             active_connections: self.tracker.snapshot().active_connections,
             dynamic_users: self.users.len(),
             generation,
+            online_users: self.online_users(),
         }
     }
 }

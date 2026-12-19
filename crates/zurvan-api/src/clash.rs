@@ -206,6 +206,8 @@ async fn handle_connection(
                     json!({
                         "id": s.meta.id.as_u64(),
                         "inbound": s.meta.inbound_tag.as_ref(),
+                        "user": s.meta.user_id.as_deref(),
+                        "source": s.meta.source.ip().to_string(),
                         "destination": s.meta.destination.to_string(),
                         "upload": s.traffic.bytes_up,
                         "download": s.traffic.bytes_down,

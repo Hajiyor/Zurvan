@@ -215,7 +215,13 @@ impl RealityServer {
         if let Some((auth_key, sni)) = self.try_authenticate_client_hello(&peek_buf) {
             let cert_key = build_reality_ed25519_certified_key(&sni, auth_key.as_bytes())?;
             let resolver = SniCertResolver::new(Some(cert_key), HashMap::new());
-            let tls_server = TlsServer::new(resolver, TlsServerOptions::default())?;
+            let tls_server = TlsServer::new(
+                resolver,
+                TlsServerOptions {
+                    alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+                    ..TlsServerOptions::default()
+                },
+            )?;
             let prefixed = PrefixedRealityStream {
                 prefix: peek_buf,
                 pos: 0,
@@ -380,6 +386,23 @@ impl AsyncWrite for PrefixedRealityStream {
 
 impl ProxyStream for PrefixedRealityStream {}
 
+
+#[derive(Debug)]
+struct RealityEd25519SigningKey(Arc<dyn rustls::sign::SigningKey>);
+
+impl rustls::sign::SigningKey for RealityEd25519SigningKey {
+    fn choose_scheme(
+        &self,
+        _offered: &[rustls::SignatureScheme],
+    ) -> Option<Box<dyn rustls::sign::Signer>> {
+        self.0.choose_scheme(&[rustls::SignatureScheme::ED25519])
+    }
+
+    fn algorithm(&self) -> rustls::SignatureAlgorithm {
+        self.0.algorithm()
+    }
+}
+
 fn build_reality_ed25519_certified_key(sni: &str, auth_key: &[u8; 32]) -> Result<Arc<CertifiedKey>> {
     let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)
         .map_err(|e| ZurvanError::Protocol(format!("Ed25519 keygen failed: {e}")))?;
@@ -403,7 +426,7 @@ fn build_reality_ed25519_certified_key(sni: &str, auth_key: &[u8; 32]) -> Result
         .map_err(|e| ZurvanError::Protocol(format!("Ed25519 signing key load failed: {e}")))?;
     Ok(Arc::new(CertifiedKey::new(
         vec![CertificateDer::from(cert_der)],
-        signing_key,
+        Arc::new(RealityEd25519SigningKey(signing_key)),
     )))
 }
 

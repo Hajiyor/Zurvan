@@ -8,7 +8,7 @@ use zurvan_net::{TcpListenerFactory, TcpListenerOptions};
 use zurvan_tls::{RealityAcceptOutcome, RealityServer, TlsServer};
 
 use crate::inbound::SessionHandler;
-use crate::server_transport::{ServerTransport, accept_server_transport};
+use crate::server_transport::{ServerTransport, accept_grpc_h2_streams, accept_server_transport};
 use crate::vless::codec::{
     VlessCommand, VlessResponse, VlessUserTable, read_vless_request, write_vless_response,
 };
@@ -182,7 +182,39 @@ async fn serve_vless_connection(
             }
         }
     };
+    if let ServerTransport::Grpc { ref service_name } = transport {
+        let svc = service_name.clone();
+        return accept_grpc_h2_streams(stream, &svc, move |sub_stream| {
+            let tag = tag.clone();
+            let users = Arc::clone(&users);
+            let decryption = decryption.clone();
+            let handler = Arc::clone(&handler);
+            let cancel = cancel.child_token();
+            async move {
+                if let Err(err) =
+                    serve_vless_stream(tag, peer, sub_stream, users, decryption, handler, cancel)
+                        .await
+                {
+                    debug!(peer = %peer, error = %err, "VLESS gRPC stream ended");
+                }
+            }
+        })
+        .await;
+    }
+
     stream = accept_server_transport(stream, &transport).await?;
+    serve_vless_stream(tag, peer, stream, users, decryption, handler, cancel).await
+}
+
+async fn serve_vless_stream(
+    tag: String,
+    peer: SocketAddr,
+    mut stream: BoxedStream,
+    users: Arc<VlessUserTable>,
+    decryption: Option<Arc<XrayVlessDecConfig>>,
+    handler: Arc<dyn SessionHandler>,
+    cancel: CancellationToken,
+) -> Result<()> {
     if let Some(dec_cfg) = decryption {
         stream = Box::new(XrayVlessEncStream::accept(stream, &dec_cfg).await?);
     }
