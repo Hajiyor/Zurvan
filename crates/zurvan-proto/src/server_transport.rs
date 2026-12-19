@@ -73,6 +73,7 @@ struct H2ServerProxyStream {
     send: h2::SendStream<Bytes>,
     raw_in: BytesMut,
     read_buf: BytesMut,
+    write_buf: Bytes,
     grpc_framing: bool,
 }
 
@@ -128,29 +129,106 @@ impl AsyncRead for H2ServerProxyStream {
 
 impl AsyncWrite for H2ServerProxyStream {
     fn poll_write(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        while !this.write_buf.is_empty() {
+            this.send.reserve_capacity(this.write_buf.len());
+            match this.send.poll_capacity(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "H2 send stream closed",
+                    )));
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Err(io::Error::other(e.to_string())));
+                }
+                Poll::Ready(Some(Ok(cap))) => {
+                    let take = cap.min(this.write_buf.len());
+                    let chunk = this.write_buf.split_to(take);
+                    this.send
+                        .send_data(chunk, false)
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                }
+            }
+        }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let payload = if self.grpc_framing {
-            encode_grpc_gun_frame(buf)
+        let take_in = buf.len().min(16_000);
+        let mut payload = if this.grpc_framing {
+            encode_grpc_gun_frame(&buf[..take_in])
         } else {
-            Bytes::copy_from_slice(buf)
+            Bytes::copy_from_slice(&buf[..take_in])
         };
-        self.send
-            .send_data(payload, false)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        Poll::Ready(Ok(buf.len()))
+        this.send.reserve_capacity(payload.len());
+        match this.send.poll_capacity(cx) {
+            Poll::Pending => {
+                // Keep unsent frame? No, caller will retry poll_write with buf.
+                return Poll::Pending;
+            }
+            Poll::Ready(None) => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "H2 send stream closed",
+                )));
+            }
+            Poll::Ready(Some(Err(e))) => {
+                return Poll::Ready(Err(io::Error::other(e.to_string())));
+            }
+            Poll::Ready(Some(Ok(cap))) => {
+                let send_now = cap.min(payload.len());
+                let chunk = payload.split_to(send_now);
+                this.send
+                    .send_data(chunk, false)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                if !payload.is_empty() {
+                    this.write_buf = payload;
+                }
+                Poll::Ready(Ok(take_in))
+            }
+        }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        while !this.write_buf.is_empty() {
+            this.send.reserve_capacity(this.write_buf.len());
+            match this.send.poll_capacity(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "H2 send stream closed",
+                    )));
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Err(io::Error::other(e.to_string())));
+                }
+                Poll::Ready(Some(Ok(cap))) => {
+                    let take = cap.min(this.write_buf.len());
+                    let chunk = this.write_buf.split_to(take);
+                    this.send
+                        .send_data(chunk, false)
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                }
+            }
+        }
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.write_buf.is_empty() {
+            match self.as_mut().poll_flush(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
         if self.grpc_framing {
             let mut trailers = http::HeaderMap::new();
             trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
@@ -225,7 +303,8 @@ pub async fn accept_server_transport(
         }
         ServerTransport::Xhttp { path } => zurvan_transport::accept_xhttp_h2(stream, path).await,
         ServerTransport::Grpc { service_name } => {
-            let expected = format!("/{service_name}/Tun");
+            let svc = service_name.trim_start_matches('/');
+    let expected = format!("/{svc}/Tun");
             accept_h2_transport(stream, &expected, true).await
         }
     }
@@ -277,6 +356,64 @@ async fn accept_h2_transport(
         send,
         raw_in: BytesMut::with_capacity(8192),
         read_buf: BytesMut::new(),
+        write_buf: Bytes::new(),
         grpc_framing,
     }))
+}
+
+pub async fn accept_grpc_h2_streams<F, Fut>(
+    stream: BoxedStream,
+    service_name: &str,
+    on_stream: F,
+) -> Result<()>
+where
+    F: Fn(BoxedStream) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let expected = format!("/{service_name}/Tun");
+    let mut conn = h2::server::handshake(stream)
+        .await
+        .map_err(|e| ZurvanError::Protocol(format!("H2 server handshake failed: {e}")))?;
+    let on_stream = std::sync::Arc::new(on_stream);
+    while let Some(req_res) = conn.accept().await {
+        let (req, mut respond) = match req_res {
+            Ok(pair) => pair,
+            Err(_) => break,
+        };
+        if !expected.is_empty() && !req.uri().path().starts_with(&expected) {
+            if let Ok(resp) = http::Response::builder()
+                .status(http::StatusCode::NOT_FOUND)
+                .body(())
+            {
+                let _ = respond.send_response(resp, true);
+            }
+            continue;
+        }
+        let resp = match http::Response::builder()
+            .status(http::StatusCode::OK)
+            .header("content-type", "application/grpc")
+            .body(())
+        {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let send = match respond.send_response(resp, false) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let recv = req.into_body();
+        let proxy_stream: BoxedStream = Box::new(H2ServerProxyStream {
+            recv,
+            send,
+            raw_in: BytesMut::with_capacity(8192),
+            read_buf: BytesMut::new(),
+            write_buf: Bytes::new(),
+            grpc_framing: true,
+        });
+        let cb = std::sync::Arc::clone(&on_stream);
+        tokio::spawn(async move {
+            cb(proxy_stream).await;
+        });
+    }
+    Ok(())
 }

@@ -42,6 +42,7 @@ pub struct FullConeUdpTable {
     udp_options: UdpSocketOptions,
     idle_timeout: Duration,
     epoch: Instant,
+    last_reap_epoch_ms: AtomicU64,
 }
 
 impl FullConeUdpTable {
@@ -51,11 +52,21 @@ impl FullConeUdpTable {
             udp_options,
             idle_timeout,
             epoch: Instant::now(),
+            last_reap_epoch_ms: AtomicU64::new(0),
         }
     }
 
     pub fn get_or_bind(&self, client_src: SocketAddr, ipv6: bool) -> Result<Arc<UdpSocket>> {
         let now_ms = self.now_ms();
+        let last_reap = self.last_reap_epoch_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last_reap) >= 30_000
+            && self
+                .last_reap_epoch_ms
+                .compare_exchange(last_reap, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            let _ = self.reap_idle();
+        }
         if let Some(entry) = self.entries.get(&client_src) {
             entry.last_used_epoch_ms.store(now_ms, Ordering::Relaxed);
             return Ok(Arc::clone(&entry.socket));
