@@ -275,9 +275,12 @@ impl RealityServer {
 
         let payload = open_session_id(&auth_key, &fields.random, &fields.session_id, &aad).ok()?;
 
-        if payload.version != REALITY_PROTO_VERSION {
-            return None;
-        }
+        // Real-world Xray/v2ray/sing-box clients encode their own client core version
+        // in `payload.version` (e.g. [24, 12, 31], [25, 1, 30], [1, 8, 24]). Rejecting
+        // anything other than [1, 8, 24] silently sends legitimate users to the fallback
+        // target. Authentication is already enforced by AEAD decryption, timestamp window,
+        // constant-time short_id matching, and replay filtering.
+        let _client_version = payload.version;
 
         let now = unix_now_secs();
         let diff = now.abs_diff(u64::from(payload.timestamp));
@@ -564,4 +567,94 @@ fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod reality_version_compat_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_modern_xray_client_version_in_session_id() {
+        let server_priv = [0x07_u8; 32];
+        let server_kp = X25519Keypair::from_secret_bytes(server_priv);
+        let client_kp = X25519Keypair::generate();
+        let short_id = [0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0];
+        let cfg = RealityServerConfig {
+            dest: SocketAddr::from(([127, 0, 0, 1], 443)),
+            server_names: vec!["www.cloudflare.com".to_owned()],
+            private_key: SecretKey::new(server_priv),
+            short_ids: vec![short_id],
+            max_time_diff_secs: 60,
+            handshake_timeout: Duration::from_secs(5),
+        };
+        let server = RealityServer::new(cfg);
+
+        // Build minimal TLS 1.3 ClientHello record containing SNI + x25519 key_share + encrypted session_id
+        let random = [0x42_u8; 32];
+        let sni = b"www.cloudflare.com";
+        let mut sni_ext = Vec::new();
+        let list_len = (1 + 2 + sni.len()) as u16;
+        sni_ext.extend_from_slice(&0x0000_u16.to_be_bytes());
+        sni_ext.extend_from_slice(&(list_len + 2).to_be_bytes());
+        sni_ext.extend_from_slice(&list_len.to_be_bytes());
+        sni_ext.push(0x00);
+        sni_ext.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        sni_ext.extend_from_slice(sni);
+
+        let mut ks_ext = Vec::new();
+        let pub_bytes = client_kp.public_bytes();
+        let ks_entry_len = (2 + 2 + 32) as u16;
+        ks_ext.extend_from_slice(&0x0033_u16.to_be_bytes());
+        ks_ext.extend_from_slice(&(ks_entry_len + 2).to_be_bytes());
+        ks_ext.extend_from_slice(&ks_entry_len.to_be_bytes());
+        ks_ext.extend_from_slice(&0x001D_u16.to_be_bytes());
+        ks_ext.extend_from_slice(&32_u16.to_be_bytes());
+        ks_ext.extend_from_slice(pub_bytes);
+
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&sni_ext);
+        exts.extend_from_slice(&ks_ext);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy version
+        body.extend_from_slice(&random);
+        body.push(32); // session_id len
+        body.extend_from_slice(&[0_u8; 32]); // placeholder for AAD
+        body.extend_from_slice(&2_u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01]);
+        body.push(1);
+        body.push(0);
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+
+        let mut hs = Vec::new();
+        hs.push(0x01); // ClientHello
+        let hs_len = body.len();
+        hs.extend_from_slice(&[
+            ((hs_len >> 16) & 0xFF) as u8,
+            ((hs_len >> 8) & 0xFF) as u8,
+            (hs_len & 0xFF) as u8,
+        ]);
+        hs.extend_from_slice(&body);
+
+        let shared = client_kp.diffie_hellman(&server_kp.public_bytes());
+        let auth_key = derive_reality_auth_key(&shared, &random).expect("auth key");
+        let payload = RealityAuthPayload {
+            version: [25, 1, 30], // modern Xray client version (not 1.8.24)
+            timestamp: unix_now_secs() as u32,
+            short_id,
+        };
+        let sid = seal_session_id(&auth_key, &random, &payload, &hs).expect("seal");
+        hs[39..71].copy_from_slice(&sid);
+
+        let mut rec = Vec::with_capacity(5 + hs.len());
+        rec.extend_from_slice(&[0x16, 0x03, 0x01]);
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+
+        assert!(
+            server.try_authenticate_client_hello(&rec).is_some(),
+            "REALITY server must accept valid AEAD session_id from modern client versions"
+        );
+    }
 }

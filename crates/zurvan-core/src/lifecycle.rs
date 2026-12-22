@@ -3398,7 +3398,7 @@ fn build_inbound_sniff_map(cfg: &Config) -> BTreeMap<String, (bool, bool)> {
 fn compile_rule_spec(
     rule: &RouteRuleConfig,
     loaded_rule_sets: &BTreeMap<String, Arc<MmapRuleSet>>,
-) -> RuleSpec {
+) -> Option<RuleSpec> {
     let action = match rule.action {
         CfgRuleAction::Reject => RouteActionKind::Reject,
         CfgRuleAction::RejectDrop => RouteActionKind::RejectDrop,
@@ -3406,11 +3406,31 @@ fn compile_rule_spec(
             RouteActionKind::Route
         }
     };
-    let rule_sets: Vec<Arc<MmapRuleSet>> = rule
-        .rule_set
-        .iter()
-        .filter_map(|tag| loaded_rule_sets.get(tag).cloned())
-        .collect();
+    let mut rule_sets: Vec<Arc<MmapRuleSet>> = Vec::with_capacity(rule.rule_set.len());
+    let mut missing_rule_sets: Vec<&str> = Vec::new();
+    for tag in &rule.rule_set {
+        if let Some(rs) = loaded_rule_sets.get(tag) {
+            rule_sets.push(Arc::clone(rs));
+        } else {
+            missing_rule_sets.push(tag.as_str());
+        }
+    }
+    if !missing_rule_sets.is_empty() {
+        warn!(
+            missing = ?missing_rule_sets,
+            outbound = %rule.outbound,
+            "routing rule references unavailable rule-set(s)"
+        );
+    }
+    // Never drop all rule_set predicates and accidentally compile an unconditional match-all rule.
+    if !rule.rule_set.is_empty() && rule_sets.is_empty() {
+        warn!(
+            rule_sets = ?rule.rule_set,
+            outbound = %rule.outbound,
+            "skipping routing rule because none of its rule-sets loaded"
+        );
+        return None;
+    }
     let networks: Vec<zurvan_common::Network> = rule
         .network
         .iter()
@@ -3442,7 +3462,7 @@ fn compile_rule_spec(
             parsed
         })
         .collect();
-    RuleSpec {
+    Some(RuleSpec {
         outbound: rule.outbound.clone(),
         action,
         sub_rule: rule.sub_rule.clone(),
@@ -3464,7 +3484,7 @@ fn compile_rule_spec(
         wifi_bssids: rule.wifi_bssid.clone(),
         rule_sets,
         ..RuleSpec::default()
-    }
+    })
 }
 
 fn spawn_remote_ruleset_refreshers(
@@ -3576,7 +3596,7 @@ fn build_router_from_config(cfg: &Config) -> Result<Router> {
         .route
         .rules
         .iter()
-        .map(|r| compile_rule_spec(r, &loaded_rule_sets))
+        .filter_map(|r| compile_rule_spec(r, &loaded_rule_sets))
         .collect();
 
     let mut sub_specs: BTreeMap<String, Vec<RuleSpec>> = BTreeMap::new();
@@ -3585,7 +3605,7 @@ fn build_router_from_config(cfg: &Config) -> Result<Router> {
             name.clone(),
             rules
                 .iter()
-                .map(|r| compile_rule_spec(r, &loaded_rule_sets))
+                .filter_map(|r| compile_rule_spec(r, &loaded_rule_sets))
                 .collect(),
         );
     }
@@ -4592,5 +4612,24 @@ fn spawn_reverse_bridges(
             })
             .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod missing_ruleset_tests {
+    use super::*;
+
+    #[test]
+    fn skips_rule_when_referenced_ruleset_failed_to_load() {
+        let rule = RouteRuleConfig {
+            rule_set: vec!["iran-security".to_owned()],
+            outbound: "block".to_owned(),
+            ..RouteRuleConfig::default()
+        };
+        let loaded: BTreeMap<String, Arc<MmapRuleSet>> = BTreeMap::new();
+        assert!(
+            compile_rule_spec(&rule, &loaded).is_none(),
+            "rule referencing missing rule-set must not degrade to match-all"
+        );
     }
 }
