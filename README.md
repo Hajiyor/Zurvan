@@ -147,40 +147,6 @@ sudo ./packaging/install-macos-service.sh install
 ./packaging/android/build-android.sh
 ```
 
-### Minimal configuration (`config.toml`)
-
-```toml
-[log]
-level = "info"
-format = "pretty"
-
-[[inbounds]]
-tag = "mixed-in"
-type = "mixed"
-listen = "127.0.0.1"
-listen_port = 1080
-sniff = true
-
-[[outbounds]]
-tag = "proxy"
-type = "vless"
-server = "edge.example.com"
-server_port = 443
-uuid = "550e8400-e29b-41d4-a716-446655440000"
-flow = "xtls-rprx-vision"
-
-[[outbounds]]
-tag = "direct"
-type = "direct"
-
-[route]
-final = "proxy"
-
-[[route.rules]]
-ip_cidr = ["10.0.0.0/8", "192.168.0.0/16"]
-outbound = "direct"
-```
-
 ## Footprint & Invariants
 
 Hardware-independent footprint and runtime invariants verified on Linux `x86_64` (see [benchmarks/README.md](benchmarks/README.md) to run Criterion timing benchmarks on your own hardware):
@@ -214,29 +180,6 @@ Zurvan ships with built-in importers and share URI codecs (`vless://`, `hy2://`,
 | Post-quantum TLS | Optional | **`X25519MLKEM768`** default |
 | Memory safety | Go GC | **Rust** (workspace `deny(unsafe_code)`, scoped OS FFI only) |
 
-## Project layout
-
-```text
-crates/zurvan-common/     Core traits, cancellation tree, connection tracker, slab pool, relay
-crates/zurvan-config/     TOML/JSON/YAML schema, validator, SecretString, compat & share URIs
-crates/zurvan-net/        Socket factory, Happy Eyeballs v2, Linux splice/kTLS/io_uring/TPROXY, Win/macOS/Android loop prevention
-crates/zurvan-crypto/     AEAD, X25519, ML-KEM-768, BLAKE3, replay filter, HW caps
-crates/zurvan-tls/        rustls/aws-lc-rs PQC TLS, ECH, JA3/JA4/H2 profiles, REALITY
-crates/zurvan-dns/        DNS router (DoH/DoT/DoQ/DoH3/UDP/TCP + detour), moka SWR cache, EDNS0 ECS, FakeIP
-crates/zurvan-route/      Protocol sniffer (TLS/QUIC/HTTP/DNS/SSH/RDP/STUN/DTLS), cross-platform process lookup, trie router, mmap .zrs
-crates/zurvan-transport/  XHTTP, WebSocket, HTTPUpgrade, gRPC, sing-mux v1, QUIC/Brutal, FinalMask
-crates/zurvan-proto/      VLESS/Vision/PQ/XUDP, AnyTLS, Trojan, SS-2022, VMess, ShadowTLS v3, SSH, Hy2, TUIC v5, WG/AWG, Mixed
-crates/zurvan-tun/        Native TUN (Linux/Wintun/macOS utun/Android VpnService), L3->L4 TCP/UDP/ICMP stack, RAII routes & DNS
-crates/zurvan-core/       Outbound chaining/groups/circuit breakers, OS System Proxy, remote rule-set refresh, hot reload, anti-DoS
-crates/zurvan-api/        Control plane user/billing API, Clash REST/WS API, Prometheus /metrics
-crates/zurvan-ffi/        C ABI & mobile SDK (cdylib/staticlib, --features mobile, zurvan.h)
-crates/zurvan-cli/        Unified zurvan CLI binary (full & lite profiles)
-benchmarks/               Criterion baseline docs and reproduction commands
-logo/                     Code-generated 2D/3D SVG & PNG brand assets, lockups, and backgrounds
-packaging/                Linux systemd unit, Windows service script, macOS launchd daemon, Android SDK/NDK scripts
-scripts/                  Linux tc netem chaos lab and 72h soak monitor
-tests/interop/            Docker Compose cross-core interoperability lab
-```
 
 ## Documentation
 
