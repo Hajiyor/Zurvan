@@ -2628,7 +2628,7 @@ fn build_outbounds_full_with_statuses(
                     host_key_algorithms: host_key_algorithms.clone(),
                     client_version: client_version
                         .clone()
-                        .unwrap_or_else(|| "SSH-2.0-Zurvan_0.1.0".to_owned()),
+                        .unwrap_or_else(|| "SSH-2.0-Zurvan_0.1.1".to_owned()),
                     keepalive_interval: keepalive_interval_secs
                         .map(Duration::from_secs)
                         .or(Some(Duration::from_secs(30))),

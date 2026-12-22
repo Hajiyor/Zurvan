@@ -465,7 +465,7 @@ final = "direct"
         let ver = unsafe { CStr::from_ptr(zurvan_version()) }
             .to_str()
             .unwrap();
-        assert_eq!(ver, "0.1.0");
+        assert_eq!(ver, "0.1.1");
 
         let raw_stats = zurvan_query_stats();
         assert!(!raw_stats.is_null());

@@ -9,13 +9,13 @@ fn zurvan_version_and_check_cli_end_to_end() {
     let flag_out = Command::new(bin).arg("--version").output().unwrap();
     assert!(flag_out.status.success());
     let flag_stdout = String::from_utf8(flag_out.stdout).unwrap();
-    assert!(flag_stdout.starts_with("Zurvan v0.1.0 Build "));
+    assert!(flag_stdout.starts_with("Zurvan v0.1.1 Build "));
 
     let ver_out = Command::new(bin).arg("version").output().unwrap();
     assert!(ver_out.status.success());
     let ver_stdout = String::from_utf8(ver_out.stdout).unwrap();
-    assert!(ver_stdout.contains("Zurvan v0.1.0 Build "));
-    assert!(ver_stdout.contains("allocator: mimalloc"));
+    assert!(ver_stdout.contains("Zurvan v0.1.1 Build "));
+    assert!(ver_stdout.contains("allocator: system"));
 
     let valid_file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
     std::fs::write(
