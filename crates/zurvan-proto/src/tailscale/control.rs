@@ -703,7 +703,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Ts2021NoiseStream<S> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        let _ = self.as_mut().poll_flush(cx);
+        std::task::ready!(self.as_mut().poll_flush(cx))?;
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
@@ -1070,10 +1070,10 @@ pub async fn sync_control_plane_once_with_dialer(
     if !reg_outcome.machine_authorized
         && let Some(auth_url) = reg_outcome.auth_url.clone()
     {
-        eprintln!("\nTailscale interactive login required.");
-        eprintln!("Open this URL in your browser (GitHub / Google / Tailscale admin console):");
-        eprintln!("  {auth_url}\n");
-        eprintln!("Waiting for browser authorization (up to 5 minutes)...");
+        tracing::warn!(
+            auth_url = %auth_url,
+            "Tailscale interactive login required; waiting for browser authorization"
+        );
         let deadline = Instant::now() + Duration::from_secs(300);
         while !reg_outcome.machine_authorized {
             if Instant::now() >= deadline {
@@ -1117,7 +1117,7 @@ pub async fn sync_control_plane_once_with_dialer(
                 }
             }
         }
-        eprintln!("Tailscale login authorized!");
+        tracing::info!("Tailscale login authorized");
     }
 
     let map_body = serde_json::json!({

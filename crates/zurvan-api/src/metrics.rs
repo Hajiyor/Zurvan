@@ -18,6 +18,7 @@ pub struct MetricsRegistry {
     pub handshake_le_100ms: AtomicU64,
     pub handshake_le_500ms: AtomicU64,
     pub handshake_inf: AtomicU64,
+    pub handshake_sum_ms: AtomicU64,
 }
 
 impl MetricsRegistry {
@@ -40,6 +41,8 @@ impl MetricsRegistry {
             self.handshake_le_500ms.fetch_add(1, Ordering::Relaxed);
         }
         self.handshake_inf.fetch_add(1, Ordering::Relaxed);
+        let ms_u64 = u64::try_from(ms).unwrap_or(u64::MAX);
+        self.handshake_sum_ms.fetch_add(ms_u64, Ordering::Relaxed);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -67,26 +70,26 @@ impl MetricsRegistry {
             "# HELP zurvan_bytes_up_total Total uplink bytes relayed."
         );
         let _ = writeln!(out, "# TYPE zurvan_bytes_up_total counter");
-        let _ = writeln!(
-            out,
-            "zurvan_bytes_up_total {}",
-            self.bytes_up_total
-                .load(Ordering::Relaxed)
-                .saturating_add(snap.total_bytes_up)
-        );
+        let manual_up = self.bytes_up_total.load(Ordering::Relaxed);
+        let bytes_up = if manual_up == 0 {
+            snap.total_bytes_up
+        } else {
+            manual_up.saturating_add(snap.total_bytes_up)
+        };
+        let _ = writeln!(out, "zurvan_bytes_up_total {bytes_up}");
 
         let _ = writeln!(
             out,
             "# HELP zurvan_bytes_down_total Total downlink bytes relayed."
         );
         let _ = writeln!(out, "# TYPE zurvan_bytes_down_total counter");
-        let _ = writeln!(
-            out,
-            "zurvan_bytes_down_total {}",
-            self.bytes_down_total
-                .load(Ordering::Relaxed)
-                .saturating_add(snap.total_bytes_down)
-        );
+        let manual_down = self.bytes_down_total.load(Ordering::Relaxed);
+        let bytes_down = if manual_down == 0 {
+            snap.total_bytes_down
+        } else {
+            manual_down.saturating_add(snap.total_bytes_down)
+        };
+        let _ = writeln!(out, "zurvan_bytes_down_total {bytes_down}");
 
         let _ = writeln!(out, "# HELP zurvan_dns_cache_hits_total DNS cache hits.");
         let _ = writeln!(out, "# TYPE zurvan_dns_cache_hits_total counter");
@@ -172,6 +175,11 @@ impl MetricsRegistry {
         );
         let _ = writeln!(
             out,
+            "zurvan_handshake_duration_ms_sum {}",
+            self.handshake_sum_ms.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
             "zurvan_handshake_duration_ms_count {}",
             self.handshake_inf.load(Ordering::Relaxed)
         );
@@ -192,10 +200,22 @@ impl MetricsRegistry {
 }
 
 pub fn probe_process_resources() -> (u64, usize) {
-    let rss_bytes = std::fs::read_to_string("/proc/self/statm")
+    let rss_from_status = std::fs::read_to_string("/proc/self/status")
         .ok()
-        .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
-        .map_or(0, |pages| pages.saturating_mul(4096));
+        .and_then(|s| {
+            s.lines().find_map(|line| {
+                let rest = line.strip_prefix("VmRSS:")?;
+                rest.split_whitespace().next()?.parse::<u64>().ok()
+            })
+        })
+        .map(|kb| kb.saturating_mul(1024));
+
+    let rss_bytes = rss_from_status.unwrap_or_else(|| {
+        std::fs::read_to_string("/proc/self/statm")
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .map_or(0, |pages| pages.saturating_mul(4096))
+    });
 
     let open_fds = std::fs::read_dir("/proc/self/fd").map_or(0, Iterator::count);
 

@@ -60,7 +60,15 @@ impl XrayVlessEncConfig {
         let mut keys = Vec::new();
         for &part in &parts[3..] {
             if part.contains('-') && part.chars().all(|c| c.is_ascii_digit() || c == '-') {
-                continue;
+                if let Some((min_s, max_s)) = part.split_once('-')
+                    && let (Ok(min_v), Ok(max_v)) = (min_s.parse::<u16>(), max_s.parse::<u16>())
+                    && min_v <= max_v
+                {
+                    continue;
+                }
+                return Err(ZurvanError::Protocol(format!(
+                    "invalid VLESS encryption padding range '{part}'"
+                )));
             }
             let decoded = URL_SAFE_NO_PAD
                 .decode(part)
@@ -96,6 +104,8 @@ impl XrayVlessEncConfig {
         })
     }
 }
+
+const DEC_SESSION_CACHE_CAP: usize = 4096;
 
 type DecSessionCache = Arc<dashmap::DashMap<[u8; 16], (Instant, [u8; 64])>>;
 
@@ -133,7 +143,15 @@ impl XrayVlessDecConfig {
         let mut keys = Vec::new();
         for &part in &parts[3..] {
             if part.contains('-') && part.chars().all(|c| c.is_ascii_digit() || c == '-') {
-                continue;
+                if let Some((min_s, max_s)) = part.split_once('-')
+                    && let (Ok(min_v), Ok(max_v)) = (min_s.parse::<u16>(), max_s.parse::<u16>())
+                    && min_v <= max_v
+                {
+                    continue;
+                }
+                return Err(ZurvanError::Protocol(format!(
+                    "invalid VLESS encryption padding range '{part}'"
+                )));
             }
             let decoded = URL_SAFE_NO_PAD
                 .decode(part)
@@ -472,10 +490,19 @@ impl<S: ProxyStream> XrayVlessEncStream<S> {
         let mut ticket = [0_u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut ticket);
         ticket[0..2].copy_from_slice(&config.ttl_secs.to_be_bytes());
+        let now = Instant::now();
+        if config.sessions.len() >= DEC_SESSION_CACHE_CAP {
+            config.sessions.retain(|_, (exp, _)| now < *exp);
+            if config.sessions.len() >= DEC_SESSION_CACHE_CAP
+                && let Some(first_key) = config.sessions.iter().next().map(|e| *e.key())
+            {
+                config.sessions.remove(&first_key);
+            }
+        }
         config.sessions.insert(
             ticket,
             (
-                Instant::now() + Duration::from_secs(u64::from(config.ttl_secs)),
+                now + Duration::from_secs(u64::from(config.ttl_secs)),
                 pfs_key,
             ),
         );
@@ -1000,10 +1027,33 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for XrayVlessEncStream<S> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let this = &mut *self;
+        if let Some(pre_bytes) = this.pre_write.take() {
+            let mut combined = BytesMut::with_capacity(pre_bytes.len() + this.wire_write_buf.len());
+            combined.extend_from_slice(&pre_bytes);
+            combined.extend_from_slice(&this.wire_write_buf);
+            this.wire_write_buf = combined;
+        }
+        while !this.wire_write_buf.is_empty() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.wire_write_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero flushing XrayVlessEncStream",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    let _ = this.wire_write_buf.split_to(n);
+                }
+            }
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        std::task::ready!(self.as_mut().poll_flush(cx))?;
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -1030,6 +1080,9 @@ const FLAG_DERIVE_KEY_CONTEXT: u32 = 1 << 5;
 const FLAG_DERIVE_KEY_MATERIAL: u32 = 1 << 6;
 
 pub fn blake3_derive_key_raw(context: &[u8], key_material: &[u8]) -> [u8; 32] {
+    if let Ok(ctx_str) = std::str::from_utf8(context) {
+        return zurvan_crypto::blake3_derive_key(ctx_str, key_material);
+    }
     let ctx_key_bytes = b3_hash_with_flags(B3_IV, context, FLAG_DERIVE_KEY_CONTEXT);
     let mut ctx_key_words = [0_u32; 8];
     let (chunks, _) = ctx_key_bytes.as_chunks::<4>();

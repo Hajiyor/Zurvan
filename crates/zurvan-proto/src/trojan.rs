@@ -391,6 +391,7 @@ impl TrojanOutbound {
                 let ws_cfg = WsConfig {
                     host: host.clone().unwrap_or_else(|| self.config.server.clone()),
                     path: path.clone(),
+                    use_tls: !matches!(self.config.security, VlessSecurity::None),
                     ..WsConfig::default()
                 };
                 Box::new(WsStream::connect(secured, &ws_cfg, &[]).await?)
@@ -478,6 +479,7 @@ impl TrojanOutbound {
                 let ws_cfg = WsConfig {
                     host: host.clone().unwrap_or_else(|| self.config.server.clone()),
                     path: path.clone(),
+                    use_tls: !matches!(self.config.security, VlessSecurity::None),
                     ..WsConfig::default()
                 };
                 Box::new(WsStream::connect(secured, &ws_cfg, &[]).await?)
@@ -568,6 +570,11 @@ impl zurvan_common::PacketConn for TrojanUdpPacketConn {
             };
             let mut meta_tail = [0_u8; 6];
             r.read_exact(&mut meta_tail).await?;
+            if &meta_tail[4..6] != b"\r\n" {
+                return Err(ZurvanError::Protocol(
+                    "missing Trojan UDP CRLF trailer".to_owned(),
+                ));
+            }
             let port = u16::from_be_bytes([meta_tail[0], meta_tail[1]]);
             let plen = usize::from(u16::from_be_bytes([meta_tail[2], meta_tail[3]]));
             let addr = Address { host, port };
@@ -729,17 +736,44 @@ impl zurvan_common::Inbound for TrojanInbound {
                             } else {
                                 Box::new(tcp)
                             };
-                            if let Ok(TrojanAcceptOutcome::Authorized(req, s)) =
-                                server.handle_connection(stream, conn_cancel.clone()).await
-                            {
-                                let meta = zurvan_common::SessionMeta::new(
-                                    zurvan_common::Network::Tcp,
-                                    peer,
-                                    req.destination,
-                                    tag,
-                                )
-                                .with_user(req.user);
-                                let _ = handler.handle_tcp(meta, s, conn_cancel).await;
+                            match server.handle_connection(stream, conn_cancel.clone()).await {
+                                Ok(TrojanAcceptOutcome::Authorized(req, s)) => {
+                                    match req.command {
+                                        TrojanCommand::Connect => {
+                                            let meta = zurvan_common::SessionMeta::new(
+                                                zurvan_common::Network::Tcp,
+                                                peer,
+                                                req.destination,
+                                                tag.clone(),
+                                            )
+                                            .with_user(req.user);
+                                            if let Err(err) = handler.handle_tcp(meta, s, conn_cancel).await {
+                                                tracing::debug!(tag = %tag, %peer, error = %err, "Trojan TCP session ended");
+                                            }
+                                        }
+                                        TrojanCommand::UdpAssociate => {
+                                            let (r, w) = tokio::io::split(s);
+                                            let pkt_conn = Box::new(TrojanUdpPacketConn {
+                                                reader: tokio::sync::Mutex::new(r),
+                                                writer: tokio::sync::Mutex::new(w),
+                                            });
+                                            let meta = zurvan_common::SessionMeta::new(
+                                                zurvan_common::Network::Udp,
+                                                peer,
+                                                req.destination,
+                                                tag.clone(),
+                                            )
+                                            .with_user(req.user);
+                                            if let Err(err) = handler.handle_udp(meta, pkt_conn, conn_cancel).await {
+                                                tracing::debug!(tag = %tag, %peer, error = %err, "Trojan UDP session ended");
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(TrojanAcceptOutcome::FallbackCompleted { .. }) => {}
+                                Err(err) => {
+                                    tracing::debug!(tag = %tag, %peer, error = %err, "Trojan handshake failed");
+                                }
                             }
                         });
                     }

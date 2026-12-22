@@ -11,13 +11,17 @@ pub struct LinuxSpliceFastPath {
 impl Default for LinuxSpliceFastPath {
     fn default() -> Self {
         Self {
-            pipe_capacity: 512 * 1024,
-            chunk_size: 512 * 1024,
+            pipe_capacity: 256 * 1024,
+            chunk_size: 256 * 1024,
         }
     }
 }
 
 impl FastPathHook for LinuxSpliceFastPath {
+    fn supports_fast_path(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
+
     fn try_relay<'a, A, B>(
         &'a self,
         a: &'a mut A,
@@ -95,7 +99,8 @@ mod linux_impl {
     }
 
     const MAX_TLS_PIPES: usize = 2;
-    const MAX_POOLED_PIPES: usize = 8;
+    const MAX_POOLED_PIPES: usize = 16;
+    const COUNTER_FLUSH_BYTES: u64 = 256 * 1024;
     static PIPE_POOL: std::sync::OnceLock<std::sync::Mutex<Vec<PipePair>>> =
         std::sync::OnceLock::new();
 
@@ -109,6 +114,7 @@ mod linux_impl {
                 let mut v = cell.borrow_mut();
                 v.iter()
                     .rposition(|p| p.capacity == capacity)
+                    .or_else(|| v.len().checked_sub(1))
                     .map(|pos| v.swap_remove(pos))
             });
             if let Some(p) = local {
@@ -116,7 +122,10 @@ mod linux_impl {
             }
             let pool = PIPE_POOL.get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(64)));
             if let Ok(mut guard) = pool.lock()
-                && let Some(pos) = guard.iter().rposition(|p| p.capacity == capacity)
+                && let Some(pos) = guard
+                    .iter()
+                    .rposition(|p| p.capacity == capacity)
+                    .or_else(|| guard.len().checked_sub(1))
             {
                 return Ok(guard.swap_remove(pos));
             }
@@ -151,18 +160,25 @@ mod linux_impl {
             if rc < 0 {
                 return Err(io::Error::last_os_error());
             }
+            let mut actual_capacity = capacity;
+            if let Ok(cap_i32) = libc::c_int::try_from(capacity) {
+                #[allow(unsafe_code)]
+                let set_rc = unsafe { libc::fcntl(fds[1], libc::F_SETPIPE_SZ, cap_i32) };
+                if set_rc > 0 {
+                    actual_capacity = set_rc as usize;
+                } else {
+                    #[allow(unsafe_code)]
+                    let get_rc = unsafe { libc::fcntl(fds[1], libc::F_GETPIPE_SZ) };
+                    if get_rc > 0 {
+                        actual_capacity = get_rc as usize;
+                    }
+                }
+            }
             let pair = Self {
                 read_fd: fds[0],
                 write_fd: fds[1],
-                capacity,
+                capacity: actual_capacity,
             };
-
-            if let Ok(cap_i32) = libc::c_int::try_from(capacity) {
-                #[allow(unsafe_code)]
-                unsafe {
-                    let _ = libc::fcntl(pair.write_fd, libc::F_SETPIPE_SZ, cap_i32);
-                }
-            }
             Ok(pair)
         }
     }
@@ -203,6 +219,18 @@ mod linux_impl {
         }
     }
 
+    #[inline]
+    fn flush_counter(counters: &TrafficCounters, is_up: bool, pending: &mut u64) {
+        if *pending > 0 {
+            if is_up {
+                counters.record_up(*pending);
+            } else {
+                counters.record_down(*pending);
+            }
+            *pending = 0;
+        }
+    }
+
     pub(super) async fn splice_bidirectional_tcp(
         a: &TcpStream,
         b: &TcpStream,
@@ -211,11 +239,12 @@ mod linux_impl {
         counters: &TrafficCounters,
         cancel: &CancellationToken,
     ) -> Result<(u64, u64)> {
-        let a_to_b = splice_one_way_tcp(a, b, pipe_cap, chunk_size, counters, true, cancel);
-        let b_to_a = splice_one_way_tcp(b, a, pipe_cap, chunk_size, counters, false, cancel);
+        let a_to_b = splice_one_way_tcp(a, b, pipe_cap, chunk_size, counters, true, true, cancel);
+        let b_to_a = splice_one_way_tcp(b, a, pipe_cap, chunk_size, counters, false, false, cancel);
         tokio::try_join!(a_to_b, b_to_a)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn splice_one_way_tcp(
         src: &TcpStream,
         dst: &TcpStream,
@@ -223,13 +252,19 @@ mod linux_impl {
         chunk_size: usize,
         counters: &TrafficCounters,
         is_up: bool,
+        eager_pipe: bool,
         cancel: &CancellationToken,
     ) -> Result<u64> {
         let src_fd = src.as_raw_fd();
         let dst_fd = dst.as_raw_fd();
         let mut total = 0_u64;
+        let mut pending_counter = 0_u64;
         let mut in_pipe = 0_usize;
-        let mut pipe: Option<PipePair> = None;
+        let mut pipe: Option<PipePair> = if eager_pipe {
+            Some(PipePair::acquire(pipe_cap)?)
+        } else {
+            None
+        };
 
         let res: Result<u64> = 'relay: loop {
             while in_pipe > 0 {
@@ -248,13 +283,13 @@ mod linux_impl {
                     Ok(written) => {
                         in_pipe -= written;
                         total = total.saturating_add(written as u64);
-                        if is_up {
-                            counters.record_up(written as u64);
-                        } else {
-                            counters.record_down(written as u64);
+                        pending_counter = pending_counter.saturating_add(written as u64);
+                        if pending_counter >= COUNTER_FLUSH_BYTES {
+                            flush_counter(counters, is_up, &mut pending_counter);
                         }
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        flush_counter(counters, is_up, &mut pending_counter);
                         tokio::select! {
                             biased;
                             () = cancel.cancelled() => break 'relay Err(ZurvanError::Cancelled),
@@ -268,6 +303,7 @@ mod linux_impl {
             }
 
             if pipe.is_none() {
+                flush_counter(counters, is_up, &mut pending_counter);
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => break 'relay Err(ZurvanError::Cancelled),
@@ -280,9 +316,10 @@ mod linux_impl {
             let Some(ref p) = pipe else {
                 break 'relay Ok(total);
             };
+            let target_chunk = chunk_size.min(p.capacity);
 
             match src.try_io(Interest::READABLE, || {
-                splice_once(src_fd, p.write_fd, chunk_size)
+                splice_once(src_fd, p.write_fd, target_chunk)
             }) {
                 Ok(0) => {
                     shutdown_wr(dst_fd);
@@ -292,6 +329,7 @@ mod linux_impl {
                     in_pipe = read_n;
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    flush_counter(counters, is_up, &mut pending_counter);
                     tokio::select! {
                         biased;
                         () = cancel.cancelled() => break 'relay Err(ZurvanError::Cancelled),
@@ -304,6 +342,7 @@ mod linux_impl {
             }
         };
 
+        flush_counter(counters, is_up, &mut pending_counter);
         if let Some(p) = pipe
             && in_pipe == 0
         {

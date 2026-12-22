@@ -10,7 +10,7 @@ use rand::Rng as _;
 use rand::RngCore as _;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, PollSender};
 use zurvan_common::{ProxyStream, Result, ZurvanError};
 
 const MUX_VER: u8 = 0x01;
@@ -19,6 +19,7 @@ const CMD_FIN: u8 = 0x02;
 const CMD_PSH: u8 = 0x03;
 const CMD_NOP: u8 = 0x04;
 const MAX_MUX_PAYLOAD: usize = 32 * 1024;
+const MAX_MUX_STREAMS: usize = 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct MuxConfig {
@@ -113,24 +114,43 @@ impl MuxSession {
 
                 match cmd {
                     CMD_SYN => {
+                        if r_streams.contains_key(&id) || r_streams.len() >= MAX_MUX_STREAMS {
+                            let fin = encode_mux_frame(CMD_FIN, id, &[], 0);
+                            let _ = r_out_tx.try_send(fin);
+                            continue;
+                        }
                         let (tx, rx) = mpsc::channel(config.stream_channel_depth.max(4));
                         r_streams.insert(id, tx);
                         let sub = MuxStream {
                             id,
                             rx,
                             rx_buf: Bytes::new(),
-                            out_tx: r_out_tx.clone(),
+                            out_tx: PollSender::new(r_out_tx.clone()),
+                            raw_out_tx: r_out_tx.clone(),
                             streams: Arc::clone(&r_streams),
                             max_padding: config.max_padding,
                             closed: false,
                         };
-                        if accept_tx.send(sub).await.is_err() {
+                        if accept_tx.try_send(sub).is_err() {
                             r_streams.remove(&id);
+                            let fin = encode_mux_frame(CMD_FIN, id, &[], 0);
+                            let _ = r_out_tx.try_send(fin);
                         }
                     }
                     CMD_PSH => {
                         if let Some(tx) = r_streams.get(&id).map(|e| e.value().clone()) {
-                            let _ = tx.send(Bytes::from(payload)).await;
+                            match tx.try_send(Bytes::from(payload)) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    tracing::warn!(stream_id = id, "mux slow stream overflow; resetting stream");
+                                    r_streams.remove(&id);
+                                    let fin = encode_mux_frame(CMD_FIN, id, &[], 0);
+                                    let _ = r_out_tx.try_send(fin);
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    r_streams.remove(&id);
+                                }
+                            }
                         }
                     }
                     CMD_FIN => {
@@ -158,6 +178,11 @@ impl MuxSession {
         if self.cancel.is_cancelled() {
             return Err(ZurvanError::Cancelled);
         }
+        if self.streams.len() >= MAX_MUX_STREAMS {
+            return Err(ZurvanError::LimitExceeded(
+                "mux session max streams reached".to_owned(),
+            ));
+        }
         let id = self.next_id.fetch_add(2, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(self.config.stream_channel_depth.max(4));
         self.streams.insert(id, tx);
@@ -172,7 +197,8 @@ impl MuxSession {
             id,
             rx,
             rx_buf: Bytes::new(),
-            out_tx: self.out_tx.clone(),
+            out_tx: PollSender::new(self.out_tx.clone()),
+            raw_out_tx: self.out_tx.clone(),
             streams: Arc::clone(&self.streams),
             max_padding: self.config.max_padding,
             closed: false,
@@ -206,7 +232,8 @@ pub struct MuxStream {
     id: u32,
     rx: mpsc::Receiver<Bytes>,
     rx_buf: Bytes,
-    out_tx: mpsc::Sender<Bytes>,
+    out_tx: PollSender<Bytes>,
+    raw_out_tx: mpsc::Sender<Bytes>,
     streams: Arc<DashMap<u32, mpsc::Sender<Bytes>>>,
     max_padding: u16,
     closed: bool,
@@ -223,7 +250,7 @@ impl Drop for MuxStream {
         let _ = self.streams.remove(&self.id);
         if !self.closed {
             let fin = encode_mux_frame(CMD_FIN, self.id, &[], 0);
-            let _ = self.out_tx.try_send(fin);
+            let _ = self.raw_out_tx.try_send(fin);
         }
     }
 }
@@ -257,17 +284,27 @@ impl AsyncRead for MuxStream {
 
 impl AsyncWrite for MuxStream {
     fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let chunk_len = buf.len().min(MAX_MUX_PAYLOAD);
-        let frame = encode_mux_frame(CMD_PSH, self.id, &buf[..chunk_len], self.max_padding);
-        match self.out_tx.try_send(frame) {
-            Ok(()) => Poll::Ready(Ok(chunk_len)),
-            Err(mpsc::error::TrySendError::Full(_)) => Poll::Pending,
-            Err(mpsc::error::TrySendError::Closed(_)) => {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        match self.out_tx.poll_reserve(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(_)) => {
                 Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "mux closed")))
+            }
+            Poll::Ready(Ok(())) => {
+                let chunk_len = buf.len().min(MAX_MUX_PAYLOAD);
+                let frame = encode_mux_frame(CMD_PSH, self.id, &buf[..chunk_len], self.max_padding);
+                match self.out_tx.send_item(frame) {
+                    Ok(()) => Poll::Ready(Ok(chunk_len)),
+                    Err(_) => {
+                        Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "mux closed")))
+                    }
+                }
             }
         }
     }
@@ -280,7 +317,7 @@ impl AsyncWrite for MuxStream {
         if !self.closed {
             self.closed = true;
             let fin = encode_mux_frame(CMD_FIN, self.id, &[], 0);
-            let _ = self.out_tx.try_send(fin);
+            let _ = self.raw_out_tx.try_send(fin);
         }
         Poll::Ready(Ok(()))
     }

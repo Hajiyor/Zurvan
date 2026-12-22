@@ -44,8 +44,15 @@ impl PacketConn for TunUdpPacketConn {
         })
     }
 
-    fn send_to<'a>(&'a self, buf: &'a [u8], _target: &'a Address) -> BoxFuture<'a, Result<usize>> {
+    fn send_to<'a>(&'a self, buf: &'a [u8], target: &'a Address) -> BoxFuture<'a, Result<usize>> {
         Box::pin(async move {
+            if target != &self.target {
+                debug!(
+                    expected = %self.target,
+                    actual = %target,
+                    "TUN UDP send_to target differs from session target"
+                );
+            }
             let guard = self.session.lock().await;
             guard.send_reply(buf).await?;
             Ok(buf.len())
@@ -89,11 +96,15 @@ impl TunInbound {
         route_cfg: TunRouteConfig,
         handler: Arc<dyn SessionHandler>,
     ) -> Self {
+        let broadcast_v4 = tun_cfg.inet4_address.map(|net| net.broadcast());
         Self {
             tag,
             tun_cfg,
             route_cfg,
-            stack_cfg: TunStackConfig::default(),
+            stack_cfg: TunStackConfig {
+                broadcast_v4,
+                ..TunStackConfig::default()
+            },
             handler,
             #[cfg(target_os = "linux")]
             preopened: std::sync::Mutex::new(None),
@@ -107,6 +118,18 @@ impl TunInbound {
             if let Ok(mut guard) = self.preopened.lock() {
                 *guard = Some(dev);
             }
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "android"
+        )))]
+        {
+            return Err(ZurvanError::Other(
+                "live TUN device opening is implemented for Linux, Windows, macOS, and Android"
+                    .into(),
+            ));
         }
         Ok(())
     }

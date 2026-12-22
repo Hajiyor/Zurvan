@@ -3,9 +3,10 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{BufMut, BytesMut};
+use rand::RngCore as _;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -17,6 +18,24 @@ pub const MKCP_CMD_ACK: u8 = 82;
 pub const MKCP_CMD_WASK: u8 = 83;
 pub const MKCP_CMD_WINS: u8 = 84;
 pub const MKCP_HEADER_LEN: usize = 24;
+const MKCP_NONCE_LEN: usize = 8;
+const MAX_MKCP_INFLIGHT: usize = 512;
+const MAX_MKCP_OOO: usize = 512;
+const MAX_MKCP_RETRIES: u32 = 16;
+const MAX_MKCP_RTO: Duration = Duration::from_secs(2);
+
+#[inline]
+const fn seq_ge(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) >= 0
+}
+
+#[derive(Debug)]
+struct UnackedPacket {
+    wire: Vec<u8>,
+    resend_at: Instant,
+    rto: Duration,
+    retries: u32,
+}
 
 #[derive(Debug, Clone)]
 pub struct MkcpConfig {
@@ -106,6 +125,13 @@ pub fn decode_mkcp_segment(buf: &[u8]) -> Result<(MkcpSegment, usize)> {
 #[derive(Debug)]
 pub struct MkcpStream {
     inner: DuplexStream,
+    cancel: CancellationToken,
+}
+
+impl Drop for MkcpStream {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 impl AsyncRead for MkcpStream {
@@ -138,12 +164,44 @@ impl AsyncWrite for MkcpStream {
 
 impl ProxyStream for MkcpStream {}
 
-fn xor_seed(data: &mut [u8], seed: Option<&[u8; 32]>) {
-    if let Some(key) = seed {
-        for (i, b) in data.iter_mut().enumerate() {
-            *b ^= key[i % 32];
-        }
+fn seal_mkcp_packet(plain: &[u8], seed: Option<&[u8; 32]>) -> Vec<u8> {
+    let Some(key) = seed else {
+        return plain.to_vec();
+    };
+    let mut nonce = [0_u8; MKCP_NONCE_LEN];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    hasher.update(&nonce);
+    let mut xof = hasher.finalize_xof();
+    let mut out = Vec::with_capacity(MKCP_NONCE_LEN + plain.len());
+    out.extend_from_slice(&nonce);
+    let mut stream = vec![0_u8; plain.len()];
+    xof.fill(&mut stream);
+    for (p, k) in plain.iter().zip(stream.iter()) {
+        out.push(p ^ k);
     }
+    out
+}
+
+fn open_mkcp_packet(wire: &[u8], seed: Option<&[u8; 32]>) -> Option<Vec<u8>> {
+    let Some(key) = seed else {
+        return Some(wire.to_vec());
+    };
+    if wire.len() < MKCP_NONCE_LEN {
+        return None;
+    }
+    let nonce = &wire[..MKCP_NONCE_LEN];
+    let body = &wire[MKCP_NONCE_LEN..];
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    hasher.update(nonce);
+    let mut xof = hasher.finalize_xof();
+    let mut stream = vec![0_u8; body.len()];
+    xof.fill(&mut stream);
+    let mut out = Vec::with_capacity(body.len());
+    for (c, k) in body.iter().zip(stream.iter()) {
+        out.push(c ^ k);
+    }
+    Some(out)
 }
 
 pub async fn connect_mkcp(remote: SocketAddr, config: MkcpConfig) -> Result<BoxedStream> {
@@ -157,26 +215,31 @@ pub async fn connect_mkcp(remote: SocketAddr, config: MkcpConfig) -> Result<Boxe
     sock.connect(remote).await?;
     let conv: u32 = rand::random();
     let seed_key = config.seed.as_deref().map(|s| *blake3::hash(s.as_bytes()).as_bytes());
-    let max_chunk = usize::from(config.mtu.max(128)).saturating_sub(MKCP_HEADER_LEN).max(64);
+    let max_chunk = usize::from(config.mtu.max(128))
+        .saturating_sub(MKCP_HEADER_LEN + if seed_key.is_some() { MKCP_NONCE_LEN } else { 0 })
+        .max(64);
     let tti = Duration::from_millis(u64::from(config.tti_ms.clamp(10, 200)));
+    let base_rto = tti.max(Duration::from_millis(50));
 
     let (client_end, mut bridge_end) = tokio::io::duplex(256 * 1024);
-    let tok = CancellationToken::new();
+    let cancel = CancellationToken::new();
+    let tok = cancel.clone();
 
     tokio::spawn(async move {
         let mut send_sn = 0_u32;
         let mut recv_nxt = 0_u32;
-        let mut unacked: HashMap<u32, Vec<u8>> = HashMap::new();
+        let mut unacked: HashMap<u32, UnackedPacket> = HashMap::new();
         let mut out_of_order: HashMap<u32, Vec<u8>> = HashMap::new();
         let mut read_buf = vec![0_u8; max_chunk];
         let mut udp_buf = vec![0_u8; 65535];
         let mut tick = tokio::time::interval(tti);
+        let epoch = Instant::now();
 
         loop {
             tokio::select! {
                 biased;
                 () = tok.cancelled() => break,
-                res = bridge_end.read(&mut read_buf) => {
+                res = bridge_end.read(&mut read_buf), if unacked.len() < MAX_MKCP_INFLIGHT => {
                     match res {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
@@ -185,15 +248,23 @@ pub async fn connect_mkcp(remote: SocketAddr, config: MkcpConfig) -> Result<Boxe
                                 cmd: MKCP_CMD_PUSH,
                                 frg: 0,
                                 wnd: 128,
-                                ts: 0,
+                                ts: epoch.elapsed().as_millis() as u32,
                                 sn: send_sn,
                                 una: recv_nxt,
                                 payload: read_buf[..n].to_vec(),
                             };
-                            if let Ok(mut pkt) = encode_mkcp_segment(&seg) {
-                                xor_seed(&mut pkt, seed_key.as_ref());
+                            if let Ok(plain) = encode_mkcp_segment(&seg) {
+                                let pkt = seal_mkcp_packet(&plain, seed_key.as_ref());
                                 let _ = sock.send(&pkt).await;
-                                unacked.insert(send_sn, pkt);
+                                unacked.insert(
+                                    send_sn,
+                                    UnackedPacket {
+                                        wire: pkt,
+                                        resend_at: Instant::now() + base_rto,
+                                        rto: base_rto,
+                                        retries: 0,
+                                    },
+                                );
                                 send_sn = send_sn.wrapping_add(1);
                             }
                         }
@@ -201,12 +272,14 @@ pub async fn connect_mkcp(remote: SocketAddr, config: MkcpConfig) -> Result<Boxe
                 }
                 res = sock.recv(&mut udp_buf) => {
                     let Ok(n) = res else { break; };
-                    xor_seed(&mut udp_buf[..n], seed_key.as_ref());
-                    let Ok((seg, _)) = decode_mkcp_segment(&udp_buf[..n]) else { continue; };
+                    let Some(plain) = open_mkcp_packet(&udp_buf[..n], seed_key.as_ref()) else {
+                        continue;
+                    };
+                    let Ok((seg, _)) = decode_mkcp_segment(&plain) else { continue; };
                     if seg.conv != conv {
                         continue;
                     }
-                    unacked.retain(|&sn, _| sn >= seg.una);
+                    unacked.retain(|&sn, _| seq_ge(sn, seg.una));
                     if seg.cmd == MKCP_CMD_ACK {
                         unacked.remove(&seg.sn);
                     } else if seg.cmd == MKCP_CMD_PUSH {
@@ -220,12 +293,12 @@ pub async fn connect_mkcp(remote: SocketAddr, config: MkcpConfig) -> Result<Boxe
                             una: recv_nxt,
                             payload: Vec::new(),
                         };
-                        if let Ok(mut apkt) = encode_mkcp_segment(&ack) {
-                            xor_seed(&mut apkt, seed_key.as_ref());
+                        if let Ok(aplain) = encode_mkcp_segment(&ack) {
+                            let apkt = seal_mkcp_packet(&aplain, seed_key.as_ref());
                             let _ = sock.send(&apkt).await;
                         }
-                        if seg.sn >= recv_nxt {
-                            out_of_order.insert(seg.sn, seg.payload);
+                        if seq_ge(seg.sn, recv_nxt) && out_of_order.len() < MAX_MKCP_OOO {
+                            out_of_order.entry(seg.sn).or_insert(seg.payload);
                             while let Some(data) = out_of_order.remove(&recv_nxt) {
                                 recv_nxt = recv_nxt.wrapping_add(1);
                                 if bridge_end.write_all(&data).await.is_err() {
@@ -236,15 +309,32 @@ pub async fn connect_mkcp(remote: SocketAddr, config: MkcpConfig) -> Result<Boxe
                     }
                 }
                 _ = tick.tick() => {
-                    for pkt in unacked.values() {
-                        let _ = sock.send(pkt).await;
+                    let now = Instant::now();
+                    let mut give_up = false;
+                    for entry in unacked.values_mut() {
+                        if now >= entry.resend_at {
+                            if entry.retries >= MAX_MKCP_RETRIES {
+                                give_up = true;
+                                break;
+                            }
+                            let _ = sock.send(&entry.wire).await;
+                            entry.retries = entry.retries.saturating_add(1);
+                            entry.rto = (entry.rto * 2).min(MAX_MKCP_RTO);
+                            entry.resend_at = now + entry.rto;
+                        }
+                    }
+                    if give_up {
+                        break;
                     }
                 }
             }
         }
     });
 
-    Ok(Box::new(MkcpStream { inner: client_end }))
+    Ok(Box::new(MkcpStream {
+        inner: client_end,
+        cancel,
+    }))
 }
 
 #[derive(Debug)]
@@ -267,7 +357,11 @@ impl MkcpListener {
         let sock = Arc::new(UdpSocket::bind(addr).await?);
         let local_addr = sock.local_addr()?;
         let seed_key = config.seed.as_deref().map(|s| *blake3::hash(s.as_bytes()).as_bytes());
-        let max_chunk = usize::from(config.mtu.max(128)).saturating_sub(MKCP_HEADER_LEN).max(64);
+        let max_chunk = usize::from(config.mtu.max(128))
+            .saturating_sub(MKCP_HEADER_LEN + if seed_key.is_some() { MKCP_NONCE_LEN } else { 0 })
+            .max(64);
+        let tti = Duration::from_millis(u64::from(config.tti_ms.clamp(10, 200)));
+        let base_rto = tti.max(Duration::from_millis(50));
         let (accept_tx, accept_rx) = mpsc::channel(64);
         let cancel = CancellationToken::new();
         let tok = cancel.clone();
@@ -281,17 +375,26 @@ impl MkcpListener {
                     () = tok.cancelled() => break,
                     res = sock.recv_from(&mut udp_buf) => {
                         let Ok((n, peer)) = res else { break; };
-                        xor_seed(&mut udp_buf[..n], seed_key.as_ref());
-                        let Ok((seg, _)) = decode_mkcp_segment(&udp_buf[..n]) else { continue; };
+                        let Some(plain) = open_mkcp_packet(&udp_buf[..n], seed_key.as_ref()) else {
+                            continue;
+                        };
+                        let Ok((seg, _)) = decode_mkcp_segment(&plain) else { continue; };
                         let key = (peer, seg.conv);
                         if let Some(tx) = sessions.get(&key) {
-                            if tx.send(seg).await.is_err() {
-                                sessions.remove(&key);
+                            if tx.is_closed() || tx.try_send(seg).is_err() {
+                                if tx.is_closed() {
+                                    sessions.remove(&key);
+                                }
+                                continue;
                             }
                             continue;
                         }
+                        if seg.cmd != MKCP_CMD_PUSH {
+                            continue;
+                        }
+                        sessions.retain(|_, tx| !tx.is_closed());
                         let (seg_tx, mut seg_rx) = mpsc::channel::<MkcpSegment>(128);
-                        let _ = seg_tx.send(seg).await;
+                        let _ = seg_tx.try_send(seg);
                         sessions.insert(key, seg_tx);
 
                         let (app_end, mut bridge_end) = tokio::io::duplex(256 * 1024);
@@ -302,15 +405,21 @@ impl MkcpListener {
                         tokio::spawn(async move {
                             let mut send_sn = 0_u32;
                             let mut recv_nxt = 0_u32;
+                            let mut unacked: HashMap<u32, UnackedPacket> = HashMap::new();
                             let mut out_of_order: HashMap<u32, Vec<u8>> = HashMap::new();
                             let mut read_buf = vec![0_u8; max_chunk];
+                            let mut tick = tokio::time::interval(tti);
+                            let epoch = Instant::now();
                             loop {
                                 tokio::select! {
                                     biased;
                                     () = sess_tok.cancelled() => break,
                                     maybe = seg_rx.recv() => {
                                         let Some(seg) = maybe else { break; };
-                                        if seg.cmd == MKCP_CMD_PUSH {
+                                        unacked.retain(|&sn, _| seq_ge(sn, seg.una));
+                                        if seg.cmd == MKCP_CMD_ACK {
+                                            unacked.remove(&seg.sn);
+                                        } else if seg.cmd == MKCP_CMD_PUSH {
                                             let ack = MkcpSegment {
                                                 conv,
                                                 cmd: MKCP_CMD_ACK,
@@ -321,12 +430,12 @@ impl MkcpListener {
                                                 una: recv_nxt,
                                                 payload: Vec::new(),
                                             };
-                                            if let Ok(mut apkt) = encode_mkcp_segment(&ack) {
-                                                xor_seed(&mut apkt, seed_key.as_ref());
+                                            if let Ok(aplain) = encode_mkcp_segment(&ack) {
+                                                let apkt = seal_mkcp_packet(&aplain, seed_key.as_ref());
                                                 let _ = sock_c.send_to(&apkt, peer).await;
                                             }
-                                            if seg.sn >= recv_nxt {
-                                                out_of_order.insert(seg.sn, seg.payload);
+                                            if seq_ge(seg.sn, recv_nxt) && out_of_order.len() < MAX_MKCP_OOO {
+                                                out_of_order.entry(seg.sn).or_insert(seg.payload);
                                                 while let Some(data) = out_of_order.remove(&recv_nxt) {
                                                     recv_nxt = recv_nxt.wrapping_add(1);
                                                     if bridge_end.write_all(&data).await.is_err() {
@@ -336,7 +445,7 @@ impl MkcpListener {
                                             }
                                         }
                                     }
-                                    res = bridge_end.read(&mut read_buf) => {
+                                    res = bridge_end.read(&mut read_buf), if unacked.len() < MAX_MKCP_INFLIGHT => {
                                         match res {
                                             Ok(0) | Err(_) => break,
                                             Ok(n) => {
@@ -345,24 +454,55 @@ impl MkcpListener {
                                                     cmd: MKCP_CMD_PUSH,
                                                     frg: 0,
                                                     wnd: 128,
-                                                    ts: 0,
+                                                    ts: epoch.elapsed().as_millis() as u32,
                                                     sn: send_sn,
                                                     una: recv_nxt,
                                                     payload: read_buf[..n].to_vec(),
                                                 };
-                                                if let Ok(mut pkt) = encode_mkcp_segment(&seg) {
-                                                    xor_seed(&mut pkt, seed_key.as_ref());
+                                                if let Ok(plain) = encode_mkcp_segment(&seg) {
+                                                    let pkt = seal_mkcp_packet(&plain, seed_key.as_ref());
                                                     let _ = sock_c.send_to(&pkt, peer).await;
+                                                    unacked.insert(
+                                                        send_sn,
+                                                        UnackedPacket {
+                                                            wire: pkt,
+                                                            resend_at: Instant::now() + base_rto,
+                                                            rto: base_rto,
+                                                            retries: 0,
+                                                        },
+                                                    );
                                                     send_sn = send_sn.wrapping_add(1);
                                                 }
                                             }
+                                        }
+                                    }
+                                    _ = tick.tick() => {
+                                        let now = Instant::now();
+                                        let mut give_up = false;
+                                        for entry in unacked.values_mut() {
+                                            if now >= entry.resend_at {
+                                                if entry.retries >= MAX_MKCP_RETRIES {
+                                                    give_up = true;
+                                                    break;
+                                                }
+                                                let _ = sock_c.send_to(&entry.wire, peer).await;
+                                                entry.retries = entry.retries.saturating_add(1);
+                                                entry.rto = (entry.rto * 2).min(MAX_MKCP_RTO);
+                                                entry.resend_at = now + entry.rto;
+                                            }
+                                        }
+                                        if give_up {
+                                            break;
                                         }
                                     }
                                 }
                             }
                         });
 
-                        let stream: BoxedStream = Box::new(MkcpStream { inner: app_end });
+                        let stream: BoxedStream = Box::new(MkcpStream {
+                            inner: app_end,
+                            cancel: sess_cancel,
+                        });
                         if accept_tx.send((stream, peer)).await.is_err() {
                             break;
                         }

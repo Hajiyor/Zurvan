@@ -271,15 +271,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AnyTlsStream<S> {
             let frame_bytes = self.raw_read_buf.split_to(7 + len);
             let cmd = AnyTlsCommand::from_byte(cmd_byte)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+            let frame_sid = u32::from_be_bytes([
+                frame_bytes[1],
+                frame_bytes[2],
+                frame_bytes[3],
+                frame_bytes[4],
+            ]);
             let payload = &frame_bytes[7..];
             match cmd {
                 AnyTlsCommand::Waste | AnyTlsCommand::Settings | AnyTlsCommand::Syn => {}
                 AnyTlsCommand::Psh => {
-                    self.decoded_read_buf.extend_from_slice(payload);
+                    if frame_sid == self.stream_id || self.stream_id == 0 {
+                        self.decoded_read_buf.extend_from_slice(payload);
+                    }
                 }
                 AnyTlsCommand::Fin => {
-                    self.eof = true;
-                    break;
+                    if frame_sid == self.stream_id || self.stream_id == 0 {
+                        self.eof = true;
+                        break;
+                    }
                 }
                 AnyTlsCommand::Alert => {
                     let msg = String::from_utf8_lossy(payload);

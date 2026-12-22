@@ -591,7 +591,10 @@ impl TunDevice for WindowsTunDevice {
         packet: Bytes,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
         Box::pin(async move {
-            if packet.is_empty() || self.shared.shutdown_flag.load(Ordering::Acquire) {
+            if self.shared.shutdown_flag.load(Ordering::Acquire) {
+                return Err(ZurvanError::Closed("Wintun TUN device closed"));
+            }
+            if packet.is_empty() {
                 return Ok(());
             }
             let len = u32::try_from(packet.len()).map_err(|_| {
@@ -607,14 +610,22 @@ impl TunDevice for WindowsTunDevice {
                 .map_err(|_| ZurvanError::Other("Wintun send lock poisoned".to_owned()))?;
 
             #[allow(unsafe_code)]
-            unsafe {
+            let allocated = unsafe {
                 let dst = (self.shared.api.allocate_send_packet)(self.shared.session, len);
                 if dst.is_null() {
-                    debug!(len, "Wintun send ring full; dropping egress packet");
-                    return Ok(());
+                    false
+                } else {
+                    std::ptr::copy_nonoverlapping(packet.as_ptr(), dst, packet.len());
+                    (self.shared.api.send_packet)(self.shared.session, dst);
+                    true
                 }
-                std::ptr::copy_nonoverlapping(packet.as_ptr(), dst, packet.len());
-                (self.shared.api.send_packet)(self.shared.session, dst);
+            };
+            if !allocated {
+                warn!(len, "Wintun send ring full; egress packet rejected");
+                return Err(ZurvanError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "Wintun send ring full",
+                )));
             }
             Ok(())
         })

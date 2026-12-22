@@ -3,7 +3,7 @@ pub mod ktls;
 pub mod splice;
 
 pub use io_uring::{AdaptiveIoBackend, IoUringCapabilities, probe_io_uring_support};
-pub use ktls::{KtlsCapabilities, KtlsCipher, KtlsDirection, probe_ktls_support};
+pub use ktls::{KtlsCapabilities, KtlsCipher, KtlsDirection, KtlsVersion, probe_ktls_support};
 pub use splice::LinuxSpliceFastPath;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

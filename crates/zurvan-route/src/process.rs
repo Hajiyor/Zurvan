@@ -66,6 +66,27 @@ fn extract_exe_basename(exe_path: &str) -> String {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
+fn parse_proc_ip(ip_hex: &str) -> Option<std::net::IpAddr> {
+    match ip_hex.len() {
+        8 => {
+            let word = u32::from_str_radix(ip_hex, 16).ok()?;
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::from(
+                word.to_ne_bytes(),
+            )))
+        }
+        32 => {
+            let mut octets = [0_u8; 16];
+            for i in 0..4 {
+                let word = u32::from_str_radix(&ip_hex[i * 8..(i + 1) * 8], 16).ok()?;
+                octets[i * 4..(i + 1) * 4].copy_from_slice(&word.to_ne_bytes());
+            }
+            Some(std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets)))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn linux_lookup(local_addr: SocketAddr, network: Network) -> Option<ProcessInfo> {
     let table_path = match (network, local_addr.is_ipv6()) {
         (Network::Tcp, false) => "/proc/net/tcp",
@@ -74,34 +95,51 @@ fn linux_lookup(local_addr: SocketAddr, network: Network) -> Option<ProcessInfo>
         (Network::Udp, true) => "/proc/net/udp6",
     };
 
+    let target_ip = local_addr.ip();
     let target_port_hex = format!("{:04X}", local_addr.port());
     let content = std::fs::read_to_string(table_path).ok()?;
-    let mut matched_inode: Option<(u64, u32)> = None;
+    let mut exact_match: Option<(u64, u32)> = None;
+    let mut wildcard_match: Option<(u64, u32)> = None;
 
     for line in content.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() < 10 {
             continue;
         }
-        let Some((_, port_hex)) = cols[1].split_once(':') else {
+        let Some((ip_hex, port_hex)) = cols[1].split_once(':') else {
             continue;
         };
         if !port_hex.eq_ignore_ascii_case(&target_port_hex) {
             continue;
         }
+        let Some(row_ip) = parse_proc_ip(ip_hex) else {
+            continue;
+        };
         let Ok(uid) = cols[7].parse::<u32>() else {
             continue;
         };
         let Ok(inode) = cols[9].parse::<u64>() else {
             continue;
         };
-        if inode > 0 {
-            matched_inode = Some((inode, uid));
+        if inode == 0 {
+            continue;
+        }
+        let ip_matches = match (target_ip, row_ip) {
+            (std::net::IpAddr::V4(t), std::net::IpAddr::V4(r)) => t == r,
+            (std::net::IpAddr::V6(t), std::net::IpAddr::V6(r)) => t == r,
+            (std::net::IpAddr::V4(t), std::net::IpAddr::V6(r)) => r.to_ipv4_mapped() == Some(t),
+            _ => false,
+        };
+        if ip_matches {
+            exact_match = Some((inode, uid));
             break;
+        }
+        if row_ip.is_unspecified() && wildcard_match.is_none() {
+            wildcard_match = Some((inode, uid));
         }
     }
 
-    let (inode, uid) = matched_inode?;
+    let (inode, uid) = exact_match.or(wildcard_match)?;
     let expected_link = format!("socket:[{inode}]");
 
     let proc_entries = std::fs::read_dir("/proc").ok()?;
@@ -141,7 +179,7 @@ fn linux_lookup(local_addr: SocketAddr, network: Network) -> Option<ProcessInfo>
     Some(ProcessInfo {
         pid: 0,
         uid,
-        name: format!("uid-{uid}"),
+        name: String::new(),
         exe_path: None,
     })
 }

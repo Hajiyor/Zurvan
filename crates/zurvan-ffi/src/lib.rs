@@ -72,6 +72,29 @@ struct GlobalFfiState {
 
 static FFI_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static FFI_STATE: OnceLock<Mutex<GlobalFfiState>> = OnceLock::new();
+static FFI_LIFECYCLE: OnceLock<Mutex<()>> = OnceLock::new();
+
+const LOG_LEVEL_INFO: c_int = 2;
+const LOG_LEVEL_ERROR: c_int = 4;
+
+fn lifecycle_lock() -> &'static Mutex<()> {
+    FFI_LIFECYCLE.get_or_init(|| Mutex::new(()))
+}
+
+fn emit_ffi_log(level: c_int, message: &str) {
+    let cb = state().lock().ok().and_then(|guard| guard.log_cb);
+    let Some(func) = cb else {
+        return;
+    };
+    let sanitized = if message.as_bytes().contains(&0) {
+        message.replace('\0', " ")
+    } else {
+        message.to_owned()
+    };
+    if let Ok(c_msg) = CString::new(sanitized) {
+        func(level, c_msg.as_ptr());
+    }
+}
 
 fn runtime() -> Option<&'static tokio::runtime::Runtime> {
     if let Some(rt) = FFI_RUNTIME.get() {
@@ -121,6 +144,11 @@ pub extern "C" fn zurvan_start_live(config_utf8: *const c_char, bind_sockets: c_
         return -4;
     };
 
+    let Ok(_lifecycle_guard) = lifecycle_lock().lock() else {
+        emit_ffi_log(LOG_LEVEL_ERROR, "lifecycle lock poisoned during start");
+        return -5;
+    };
+
     let prev_engine = {
         let Ok(mut guard) = state().lock() else {
             return -5;
@@ -148,9 +176,14 @@ pub extern "C" fn zurvan_start_live(config_utf8: *const c_char, bind_sockets: c_
             };
             guard.engine = Some(Arc::new(engine));
             guard.tracker = Some(tracker);
+            drop(guard);
+            emit_ffi_log(LOG_LEVEL_INFO, "zurvan engine started");
             0
         }
-        Err(_) => -6,
+        Err(err) => {
+            emit_ffi_log(LOG_LEVEL_ERROR, &format!("zurvan engine start failed: {err}"));
+            -6
+        }
     }
 }
 
@@ -182,8 +215,14 @@ pub extern "C" fn zurvan_reload(config_utf8: *const c_char) -> c_int {
         eng
     };
     match rt.block_on(engine.reload(parsed)) {
-        Ok(_) => 0,
-        Err(_) => -7,
+        Ok(_) => {
+            emit_ffi_log(LOG_LEVEL_INFO, "zurvan engine reloaded");
+            0
+        }
+        Err(err) => {
+            emit_ffi_log(LOG_LEVEL_ERROR, &format!("zurvan engine reload failed: {err}"));
+            -7
+        }
     }
 }
 
@@ -282,7 +321,11 @@ pub extern "C" fn zurvan_ping_uri(uri_utf8: *const c_char, timeout_ms: u64) -> *
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_version() -> *const c_char {
-    const VERSION_CSTR: &CStr = c"0.1.0";
+    const VERSION_CSTR: &CStr =
+        match CStr::from_bytes_with_nul(concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes()) {
+            Ok(c) => c,
+            Err(_) => c"0.0.0",
+        };
     VERSION_CSTR.as_ptr()
 }
 
@@ -334,6 +377,10 @@ pub extern "C" fn zurvan_query_stats() -> *mut c_char {
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_stop() -> c_int {
+    let Ok(_lifecycle_guard) = lifecycle_lock().lock() else {
+        return -2;
+    };
+    emit_ffi_log(LOG_LEVEL_INFO, "zurvan engine stopping");
     let engine = {
         let Ok(mut guard) = state().lock() else {
             return -2;
@@ -341,10 +388,12 @@ pub extern "C" fn zurvan_stop() -> c_int {
         guard.tracker = None;
         guard.attached_tun_fd = None;
         guard.protect_cb = None;
+        guard.log_cb = None;
         guard.engine.take()
     };
     zurvan_tun::set_attached_tun_fd(None);
     zurvan_net::set_socket_protector(None);
+    zurvan_net::set_protect_socket_path(None);
     if let Some(eng) = engine
         && let Some(rt) = runtime()
     {
@@ -367,6 +416,14 @@ mod tests {
 
     extern "C" fn mock_protect(fd: c_int) -> c_int {
         if fd == 77 { 0 } else { -1 }
+    }
+
+    static LOG_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    extern "C" fn mock_log(_level: c_int, msg: *const c_char) {
+        if !msg.is_null() {
+            LOG_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     #[test]
@@ -393,7 +450,10 @@ final = "direct"
         )
         .unwrap();
 
+        LOG_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(zurvan_set_log_callback(Some(mock_log)), 0);
         assert_eq!(zurvan_start(cfg.as_ptr()), 0);
+        assert!(LOG_CALLS.load(std::sync::atomic::Ordering::Relaxed) >= 1);
         assert_eq!(zurvan_attach_tun_fd(42), 0);
         assert_eq!(zurvan_tun::attached_tun_fd(), Some(42));
         assert_eq!(zurvan_reload(cfg.as_ptr()), 0);

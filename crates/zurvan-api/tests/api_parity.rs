@@ -54,6 +54,8 @@ fn section3_v2ray_grpc_ssm_cache_file_ntp_and_resolved() {
 
     assert_eq!(build_sntp_request()[0], 0x23);
     let mut fake_sntp = [0_u8; 48];
+    fake_sntp[0] = (4 << 3) | 4;
+    fake_sntp[1] = 2;
     fake_sntp[40..44].copy_from_slice(&3_900_000_000_u32.to_be_bytes());
     assert!(parse_sntp_transmit_unix_secs(&fake_sntp).unwrap() > 1_600_000_000);
     let ntp = NtpService::new("pool.ntp.org", 123);

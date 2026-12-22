@@ -343,6 +343,27 @@ static DNS_CACHE: std::sync::OnceLock<std::sync::Mutex<DnsCacheMap>> = std::sync
 static DNS_INFLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, u16)>>> =
     std::sync::OnceLock::new();
 const DNS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+const DNS_CACHE_MAX_ENTRIES: usize = 4096;
+
+fn insert_dns_cache(
+    guard: &mut DnsCacheMap,
+    key: (String, u16),
+    addrs: Vec<SocketAddr>,
+    now: std::time::Instant,
+) {
+    if guard.len() >= DNS_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+        guard.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < DNS_CACHE_TTL);
+        if guard.len() >= DNS_CACHE_MAX_ENTRIES
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+    }
+    guard.insert(key, (addrs, now));
+}
 
 pub fn set_default_outbound_fwmark(mark: Option<u32>) {
     DEFAULT_OUTBOUND_FWMARK.store(mark.unwrap_or(0), std::sync::atomic::Ordering::Release);
@@ -444,7 +465,7 @@ pub async fn resolve_host_cached(
                         && let Some(c) = DNS_CACHE.get()
                         && let Ok(mut guard) = c.lock()
                     {
-                        guard.insert(bg_key.clone(), (addrs, std::time::Instant::now()));
+                        insert_dns_cache(&mut guard, bg_key.clone(), addrs, std::time::Instant::now());
                     }
                 }
                 if let Some(inf) = DNS_INFLIGHT.get()
@@ -474,7 +495,7 @@ pub async fn resolve_host_cached(
         )));
     }
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(key, (addrs.clone(), std::time::Instant::now()));
+        insert_dns_cache(&mut guard, key, addrs.clone(), std::time::Instant::now());
     }
     Ok(addrs)
 }
@@ -485,21 +506,30 @@ pub async fn connect_tcp_host(
     timeout: std::time::Duration,
 ) -> Result<TcpStream> {
     let fwmark = default_outbound_fwmark();
-    let dialer = TcpDialer::new(TcpDialerOptions {
+    let dialer = std::sync::Arc::new(TcpDialer::new(TcpDialerOptions {
         nodelay: true,
         fwmark,
         connect_timeout: Some(timeout),
         ..TcpDialerOptions::default()
-    });
+    }));
 
     let addrs = resolve_host_cached(host, port, timeout).await?;
-    let mut last_err = None;
-    for addr in addrs {
-        match dialer.connect(addr).await {
-            Ok(s) => return Ok(s),
-            Err(err) => last_err = Some(err),
-        }
+    let ips: Vec<std::net::IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
+    let ordered: Vec<SocketAddr> =
+        crate::happy_eyeballs::order_addresses(&ips, crate::happy_eyeballs::DomainStrategy::PreferIpv4)
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect();
+    if ordered.len() == 1 {
+        return dialer.connect(ordered[0]).await;
     }
-    Err(last_err
-        .unwrap_or_else(|| ZurvanError::Other(format!("failed to connect to '{host}:{port}'"))))
+    crate::happy_eyeballs::race_connect_with(
+        ordered,
+        crate::happy_eyeballs::DEFAULT_ATTEMPT_DELAY,
+        move |addr| {
+            let dialer = std::sync::Arc::clone(&dialer);
+            async move { dialer.connect(addr).await }
+        },
+    )
+    .await
 }

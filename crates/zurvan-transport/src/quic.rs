@@ -3,12 +3,13 @@ use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use blake2::Digest as _;
 use blake2::digest::consts::U32;
+use dashmap::DashMap;
 use quinn::congestion::{BbrConfig, Controller, ControllerFactory, CubicConfig};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{
@@ -292,12 +293,27 @@ impl ControllerFactory for BrutalConfig {
 }
 
 #[derive(Debug, Clone)]
+struct QuicTransformSpec {
+    salamander_password: Option<String>,
+    hop_ports: Vec<u16>,
+    hop_interval: Duration,
+    logical_server_port: u16,
+    udp_recv_buffer: usize,
+    udp_send_buffer: usize,
+}
+
+fn transform_registry() -> &'static DashMap<SocketAddr, QuicTransformSpec> {
+    static REG: OnceLock<DashMap<SocketAddr, QuicTransformSpec>> = OnceLock::new();
+    REG.get_or_init(DashMap::new)
+}
+
+#[derive(Debug, Clone)]
 pub struct BrutalController {
     target_bps: u64,
     min_ack_rate: f64,
     mtu: u64,
-    acked_pkts: u64,
-    lost_pkts: u64,
+    acked_bytes: u64,
+    lost_bytes: u64,
     rtt: Duration,
     window: u64,
 }
@@ -308,27 +324,32 @@ impl BrutalController {
         let initial_window = (mtu * 32).max(target_bps / 10);
         Self {
             target_bps: target_bps.max(64 * 1024),
-            min_ack_rate: min_ack_rate.clamp(0.1, 1.0),
+            min_ack_rate: min_ack_rate.clamp(0.25, 1.0),
             mtu,
-            acked_pkts: 100,
-            lost_pkts: 0,
+            acked_bytes: 0,
+            lost_bytes: 0,
             rtt: Duration::from_millis(50),
             window: initial_window,
         }
     }
 
     fn recompute_window(&mut self) {
-        let total = self.acked_pkts.saturating_add(self.lost_pkts).max(1);
-        let ack_rate = (self.acked_pkts as f64 / total as f64).clamp(self.min_ack_rate, 1.0);
-        let effective_bps = (self.target_bps as f64) / ack_rate;
-        let rtt_secs = self.rtt.as_secs_f64().max(0.005);
+        let total = self.acked_bytes.saturating_add(self.lost_bytes);
+        let ack_rate = if total == 0 {
+            1.0
+        } else {
+            (self.acked_bytes as f64 / total as f64).clamp(self.min_ack_rate, 1.0)
+        };
+        let max_bps = (self.target_bps as f64) * 2.0;
+        let effective_bps = ((self.target_bps as f64) / ack_rate).min(max_bps);
+        let rtt_secs = self.rtt.as_secs_f64().clamp(0.005, 1.0);
 
         let computed = (effective_bps * rtt_secs * 1.5) as u64;
-        self.window = computed.max(self.mtu * 10);
+        self.window = computed.clamp(self.mtu * 10, (self.target_bps.saturating_mul(2)).max(self.mtu * 32));
 
-        if total > 2000 {
-            self.acked_pkts /= 2;
-            self.lost_pkts /= 2;
+        if total > 2 * 1024 * 1024 {
+            self.acked_bytes /= 2;
+            self.lost_bytes /= 2;
         }
     }
 }
@@ -338,11 +359,11 @@ impl Controller for BrutalController {
         &mut self,
         _now: Instant,
         _sent: Instant,
-        _bytes: u64,
+        bytes: u64,
         _app_limited: bool,
         rtt: &quinn_proto::RttEstimator,
     ) {
-        self.acked_pkts = self.acked_pkts.saturating_add(1);
+        self.acked_bytes = self.acked_bytes.saturating_add(bytes);
         self.rtt = rtt.get();
         self.recompute_window();
     }
@@ -352,9 +373,9 @@ impl Controller for BrutalController {
         _now: Instant,
         _sent: Instant,
         _is_persistent_congestion: bool,
-        _lost_bytes: u64,
+        lost_bytes: u64,
     ) {
-        self.lost_pkts = self.lost_pkts.saturating_add(1);
+        self.lost_bytes = self.lost_bytes.saturating_add(lost_bytes);
         self.recompute_window();
     }
 
@@ -440,9 +461,15 @@ pub fn bind_quic_server(
     })
     .bind_std(bind_addr)?;
 
+    if !options.hop_ports.is_empty() {
+        tracing::warn!(
+            hop_port_count = options.hop_ports.len(),
+            "QUIC server-side hop_ports require external DNAT or multi-port binds"
+        );
+    }
     let runtime = quinn::default_runtime()
         .ok_or_else(|| ZurvanError::Other("no async runtime available for quinn".to_owned()))?;
-    if options
+    let endpoint = if options
         .salamander_password
         .as_deref()
         .is_some_and(|s| !s.is_empty())
@@ -453,15 +480,29 @@ pub fn bind_quic_server(
             options.salamander_password.as_deref(),
             Vec::new(),
             options.hop_interval,
-            0,
+            options.logical_server_port,
         ));
-        Endpoint::new_with_abstract_socket(
+        let ep = Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
             Some(server_cfg),
             wrapped,
             runtime,
         )
-        .map_err(ZurvanError::Io)
+        .map_err(ZurvanError::Io)?;
+        if let Ok(addr) = ep.local_addr() {
+            transform_registry().insert(
+                addr,
+                QuicTransformSpec {
+                    salamander_password: options.salamander_password.clone(),
+                    hop_ports: Vec::new(),
+                    hop_interval: options.hop_interval,
+                    logical_server_port: options.logical_server_port,
+                    udp_recv_buffer: options.udp_recv_buffer,
+                    udp_send_buffer: options.udp_send_buffer,
+                },
+            );
+        }
+        ep
     } else {
         Endpoint::new(
             EndpointConfig::default(),
@@ -469,8 +510,9 @@ pub fn bind_quic_server(
             std_udp,
             runtime,
         )
-        .map_err(ZurvanError::Io)
-    }
+        .map_err(ZurvanError::Io)?
+    };
+    Ok(endpoint)
 }
 
 pub fn bind_quic_client(
@@ -527,8 +569,22 @@ pub fn bind_quic_client(
             options.hop_interval,
             options.logical_server_port,
         ));
-        Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, wrapped, runtime)
-            .map_err(ZurvanError::Io)?
+        let ep = Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, wrapped, runtime)
+            .map_err(ZurvanError::Io)?;
+        if let Ok(addr) = ep.local_addr() {
+            transform_registry().insert(
+                addr,
+                QuicTransformSpec {
+                    salamander_password: options.salamander_password.clone(),
+                    hop_ports: options.hop_ports.clone(),
+                    hop_interval: options.hop_interval,
+                    logical_server_port: options.logical_server_port,
+                    udp_recv_buffer: options.udp_recv_buffer,
+                    udp_send_buffer: options.udp_send_buffer,
+                },
+            );
+        }
+        ep
     } else {
         Endpoint::new(EndpointConfig::default(), None, std_udp, runtime)
             .map_err(ZurvanError::Io)?
@@ -538,8 +594,33 @@ pub fn bind_quic_client(
 }
 
 pub fn migrate_quic_endpoint(endpoint: &Endpoint, new_bind: SocketAddr) -> Result<()> {
-    let std_udp = UdpSocketFactory::default().bind_std(new_bind)?;
-    endpoint.rebind(std_udp).map_err(ZurvanError::Io)
+    let old_addr = endpoint.local_addr().ok();
+    let spec = old_addr.and_then(|addr| transform_registry().remove(&addr).map(|(_, v)| v));
+    let sock_opts = spec.as_ref().map_or_else(UdpSocketOptions::default, |s| UdpSocketOptions {
+        recv_buffer_size: Some(s.udp_recv_buffer),
+        send_buffer_size: Some(s.udp_send_buffer),
+        ..UdpSocketOptions::default()
+    });
+    let std_udp = UdpSocketFactory::new(sock_opts).bind_std(new_bind)?;
+    if let Some(spec) = spec {
+        let runtime = quinn::default_runtime()
+            .ok_or_else(|| ZurvanError::Other("no async runtime available for quinn".to_owned()))?;
+        let raw_sock = runtime.wrap_udp_socket(std_udp).map_err(ZurvanError::Io)?;
+        let wrapped = Arc::new(QuicUdpTransform::new(
+            raw_sock,
+            spec.salamander_password.as_deref(),
+            spec.hop_ports.clone(),
+            spec.hop_interval,
+            spec.logical_server_port,
+        ));
+        endpoint.rebind_abstract(wrapped).map_err(ZurvanError::Io)?;
+        if let Ok(new_addr) = endpoint.local_addr() {
+            transform_registry().insert(new_addr, spec);
+        }
+        Ok(())
+    } else {
+        endpoint.rebind(std_udp).map_err(ZurvanError::Io)
+    }
 }
 
 #[derive(Debug)]

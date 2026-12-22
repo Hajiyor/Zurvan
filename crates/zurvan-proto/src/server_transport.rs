@@ -168,7 +168,6 @@ impl AsyncWrite for H2ServerProxyStream {
         this.send.reserve_capacity(payload.len());
         match this.send.poll_capacity(cx) {
             Poll::Pending => {
-                // Keep unsent frame? No, caller will retry poll_write with buf.
                 return Poll::Pending;
             }
             Poll::Ready(None) => {
@@ -243,8 +242,16 @@ impl AsyncWrite for H2ServerProxyStream {
 impl ProxyStream for H2ServerProxyStream {}
 
 pub async fn accept_server_transport(
+    stream: BoxedStream,
+    transport: &ServerTransport,
+) -> Result<BoxedStream> {
+    accept_server_transport_with_xhttp_registry(stream, transport, None).await
+}
+
+pub async fn accept_server_transport_with_xhttp_registry(
     mut stream: BoxedStream,
     transport: &ServerTransport,
+    xhttp_registry: Option<std::sync::Arc<zurvan_transport::XhttpSessionRegistry>>,
 ) -> Result<BoxedStream> {
     match transport {
         ServerTransport::Raw => Ok(stream),
@@ -275,13 +282,44 @@ pub async fn accept_server_transport(
                 }
             };
             let req_head = String::from_utf8_lossy(&header_buf[..header_end]);
-            let first_line = req_head.lines().next().unwrap_or_default();
-            if !path.is_empty() && !first_line.contains(path.as_str()) {
+            let mut lines = req_head.lines();
+            let first_line = lines.next().unwrap_or_default();
+            let req_path = first_line
+                .split_whitespace()
+                .nth(1)
+                .map(|target| target.split('?').next().unwrap_or(target))
+                .unwrap_or_default();
+            let mut has_upgrade_conn = false;
+            let mut has_upgrade_ws = false;
+            for line in lines {
+                if let Some((name, val)) = line.split_once(':') {
+                    let n = name.trim();
+                    let v = val.trim();
+                    if n.eq_ignore_ascii_case("connection")
+                        && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+                    {
+                        has_upgrade_conn = true;
+                    } else if n.eq_ignore_ascii_case("upgrade")
+                        && v.eq_ignore_ascii_case("websocket")
+                    {
+                        has_upgrade_ws = true;
+                    }
+                }
+            }
+            if !has_upgrade_conn || !has_upgrade_ws {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                return Err(ZurvanError::Protocol(
+                    "HTTPUpgrade missing Connection: Upgrade or Upgrade: websocket header".into(),
+                ));
+            }
+            if !path.is_empty() && req_path != path.as_str() {
                 let _ = stream
                     .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
                     .await;
                 return Err(ZurvanError::Protocol(format!(
-                    "HTTPUpgrade path mismatch (expected '{path}')"
+                    "HTTPUpgrade path mismatch (got '{req_path}', expected '{path}')"
                 )));
             }
             stream
@@ -301,10 +339,16 @@ pub async fn accept_server_transport(
                 }))
             }
         }
-        ServerTransport::Xhttp { path } => zurvan_transport::accept_xhttp_h2(stream, path).await,
+        ServerTransport::Xhttp { path } => {
+            if let Some(reg) = xhttp_registry {
+                zurvan_transport::xhttp::accept_xhttp_h2_with_registry(stream, path, reg).await
+            } else {
+                zurvan_transport::accept_xhttp_h2(stream, path).await
+            }
+        }
         ServerTransport::Grpc { service_name } => {
             let svc = service_name.trim_start_matches('/');
-    let expected = format!("/{svc}/Tun");
+            let expected = format!("/{svc}/Tun");
             accept_h2_transport(stream, &expected, true).await
         }
     }
@@ -370,7 +414,8 @@ where
     F: Fn(BoxedStream) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let expected = format!("/{service_name}/Tun");
+    let svc = service_name.trim_start_matches('/');
+    let expected = format!("/{svc}/Tun");
     let mut conn = h2::server::handshake(stream)
         .await
         .map_err(|e| ZurvanError::Protocol(format!("H2 server handshake failed: {e}")))?;

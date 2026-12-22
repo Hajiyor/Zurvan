@@ -105,6 +105,20 @@ pub fn build_route_plan(cfg: &TunRouteConfig) -> Vec<RouteAction> {
                 rollback_cmd: format!("{ip_cmd} rule del to {subnet} lookup main pref 8400"),
             });
         }
+        for iface in &cfg.excluded_interfaces {
+            let trimmed = iface.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            actions.push(RouteAction {
+                apply_cmd: format!("ip rule add iif {trimmed} lookup main pref 8400"),
+                rollback_cmd: format!("ip rule del iif {trimmed} lookup main pref 8400"),
+            });
+            actions.push(RouteAction {
+                apply_cmd: format!("ip -6 rule add iif {trimmed} lookup main pref 8400"),
+                rollback_cmd: format!("ip -6 rule del iif {trimmed} lookup main pref 8400"),
+            });
+        }
         actions.push(RouteAction {
             apply_cmd: format!(
                 "ip -6 rule add not fwmark {:#x} table {} pref 8500",
@@ -119,18 +133,7 @@ pub fn build_route_plan(cfg: &TunRouteConfig) -> Vec<RouteAction> {
             apply_cmd: "ip -6 rule add to fe80::/10 lookup main pref 8400".to_owned(),
             rollback_cmd: "ip -6 rule del to fe80::/10 lookup main pref 8400".to_owned(),
         });
-        if cfg.strict_route {
-            actions.push(RouteAction {
-                apply_cmd: format!(
-                    "ip -6 route replace default dev {} table {}",
-                    cfg.interface, cfg.route_table
-                ),
-                rollback_cmd: format!(
-                    "ip -6 route del default dev {} table {}",
-                    cfg.interface, cfg.route_table
-                ),
-            });
-        } else {
+        if cfg.strict_route && cfg.inet6_address.is_none() {
             actions.push(RouteAction {
                 apply_cmd: format!(
                     "ip -6 route replace prohibit default table {}",
@@ -141,12 +144,97 @@ pub fn build_route_plan(cfg: &TunRouteConfig) -> Vec<RouteAction> {
                     cfg.route_table
                 ),
             });
+        } else {
+            actions.push(RouteAction {
+                apply_cmd: format!(
+                    "ip -6 route replace default dev {} table {}",
+                    cfg.interface, cfg.route_table
+                ),
+                rollback_cmd: format!(
+                    "ip -6 route del default dev {} table {}",
+                    cfg.interface, cfg.route_table
+                ),
+            });
         }
-    } else {
-        actions.push(RouteAction {
-            apply_cmd: format!("route add default -interface {}", cfg.interface),
-            rollback_cmd: format!("route delete default -interface {}", cfg.interface),
-        });
+    } else if cfg!(target_os = "macos") {
+        if cfg.inet4_address.is_some() {
+            for cidr in ["0.0.0.0/1", "128.0.0.0/1"] {
+                actions.push(RouteAction {
+                    apply_cmd: format!(
+                        "/sbin/route -n add -net {cidr} -interface {}",
+                        cfg.interface
+                    ),
+                    rollback_cmd: format!(
+                        "/sbin/route -n delete -net {cidr} -interface {}",
+                        cfg.interface
+                    ),
+                });
+            }
+        }
+        if cfg.inet6_address.is_some() {
+            for cidr in ["::/1", "8000::/1"] {
+                actions.push(RouteAction {
+                    apply_cmd: format!(
+                        "/sbin/route -n add -inet6 {cidr} -interface {}",
+                        cfg.interface
+                    ),
+                    rollback_cmd: format!(
+                        "/sbin/route -n delete -inet6 {cidr} -interface {}",
+                        cfg.interface
+                    ),
+                });
+            }
+        }
+        if let Some(gw) = cfg.egress_gateway {
+            for subnet in &cfg.excluded_subnets {
+                match (subnet, gw) {
+                    (IpNet::V4(v4net), IpAddr::V4(gw4)) if !v4net.addr().is_loopback() => {
+                        let cidr = format!("{}/{}", v4net.network(), v4net.prefix_len());
+                        actions.push(RouteAction {
+                            apply_cmd: format!("/sbin/route -n add -net {cidr} {gw4}"),
+                            rollback_cmd: format!("/sbin/route -n delete -net {cidr}"),
+                        });
+                    }
+                    (IpNet::V6(v6net), IpAddr::V6(gw6)) if !v6net.addr().is_loopback() => {
+                        let cidr = format!("{}/{}", v6net.network(), v6net.prefix_len());
+                        actions.push(RouteAction {
+                            apply_cmd: format!("/sbin/route -n add -inet6 {cidr} {gw6}"),
+                            rollback_cmd: format!("/sbin/route -n delete -inet6 {cidr}"),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    } else if cfg!(windows) {
+        if cfg.inet4_address.is_some() {
+            for cidr in ["0.0.0.0/1", "128.0.0.0/1"] {
+                actions.push(RouteAction {
+                    apply_cmd: format!(
+                        "netsh interface ipv4 add route {cidr} interface={}",
+                        cfg.interface
+                    ),
+                    rollback_cmd: format!(
+                        "netsh interface ipv4 delete route {cidr} interface={}",
+                        cfg.interface
+                    ),
+                });
+            }
+        }
+        if cfg.inet6_address.is_some() {
+            for cidr in ["::/1", "8000::/1"] {
+                actions.push(RouteAction {
+                    apply_cmd: format!(
+                        "netsh interface ipv6 add route {cidr} interface={}",
+                        cfg.interface
+                    ),
+                    rollback_cmd: format!(
+                        "netsh interface ipv6 delete route {cidr} interface={}",
+                        cfg.interface
+                    ),
+                });
+            }
+        }
     }
 
     actions
@@ -370,56 +458,59 @@ impl Drop for RouteGuard {
 }
 
 #[cfg(target_os = "linux")]
-fn apply_linux_tun_dns(cfg: &TunRouteConfig) -> Option<String> {
-    let dns_ip = cfg
-        .dns_servers
-        .iter()
-        .find_map(|ip| match ip {
-            IpAddr::V4(v4) => Some(v4.to_string()),
-            IpAddr::V6(_) => None,
-        })
-        .unwrap_or_else(|| "1.1.1.1".to_owned());
-
-    let dns_ok = std::process::Command::new("resolvectl")
-        .args(["dns", &cfg.interface, &dns_ip])
+fn run_resolvectl(args: &[&str]) -> bool {
+    match std::process::Command::new("resolvectl")
+        .args(args)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if !dns_ok {
+        .stderr(std::process::Stdio::piped())
+        .output()
+    {
+        Ok(output) if output.status.success() => true,
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            warn!(
+                args = ?args,
+                status = ?output.status.code(),
+                error = %stderr.trim(),
+                "resolvectl command failed"
+            );
+            false
+        }
+        Err(err) => {
+            warn!(args = ?args, error = %err, "failed to execute resolvectl");
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_tun_dns(cfg: &TunRouteConfig) -> Option<String> {
+    let dns_list: Vec<String> = if cfg.dns_servers.is_empty() {
+        vec!["1.1.1.1".to_owned()]
+    } else {
+        cfg.dns_servers.iter().map(ToString::to_string).collect()
+    };
+
+    let mut args: Vec<&str> = Vec::with_capacity(2 + dns_list.len());
+    args.push("dns");
+    args.push(&cfg.interface);
+    for ip in &dns_list {
+        args.push(ip.as_str());
+    }
+    if !run_resolvectl(&args) {
         return None;
     }
-    let _ = std::process::Command::new("resolvectl")
-        .args(["domain", &cfg.interface, "~."])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    let _ = std::process::Command::new("resolvectl")
-        .args(["default-route", &cfg.interface, "true"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    let _ = std::process::Command::new("resolvectl")
-        .arg("flush-caches")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    debug!(interface = %cfg.interface, dns = %dns_ip, "configured Linux systemd-resolved DNS on TUN interface");
+    let _ = run_resolvectl(&["domain", &cfg.interface, "~."]);
+    let _ = run_resolvectl(&["default-route", &cfg.interface, "true"]);
+    let _ = run_resolvectl(&["flush-caches"]);
+    debug!(interface = %cfg.interface, dns = ?dns_list, "configured Linux systemd-resolved DNS on TUN interface");
     Some(cfg.interface.clone())
 }
 
 #[cfg(target_os = "linux")]
 fn rollback_linux_tun_dns(interface: &str) {
-    let _ = std::process::Command::new("resolvectl")
-        .args(["revert", interface])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    let _ = std::process::Command::new("resolvectl")
-        .arg("flush-caches")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    let _ = run_resolvectl(&["revert", interface]);
+    let _ = run_resolvectl(&["flush-caches"]);
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -471,6 +562,7 @@ mod windows_route {
         interface_name: String,
         interface_guid: Option<GUID>,
         installed_routes: Vec<MIB_IPFORWARD_ROW2>,
+        strict_route: bool,
     }
 
     #[allow(unsafe_code)]
@@ -763,6 +855,7 @@ mod windows_route {
                 interface_name: cfg.interface.clone(),
                 interface_guid,
                 installed_routes,
+                strict_route: false,
             });
         }
 
@@ -772,6 +865,7 @@ mod windows_route {
                     interface_name: cfg.interface.clone(),
                     interface_guid,
                     installed_routes: std::mem::take(&mut installed_routes),
+                    strict_route: false,
                 });
                 return Err(err);
             }
@@ -783,14 +877,18 @@ mod windows_route {
             try_install(make_tun_route_v4(tun_luid, Ipv4Addr::new(128, 0, 0, 0), 1))?;
         }
         if cfg.inet6_address.is_some() {
-            let _ = install_route_row(
+            if let Err(err) = install_route_row(
                 &make_tun_route_v6(tun_luid, Ipv6Addr::UNSPECIFIED, 1),
                 &mut installed_routes,
-            );
-            let _ = install_route_row(
+            ) {
+                warn!(error = %err, "failed to install Windows IPv6 ::/1 route");
+            }
+            if let Err(err) = install_route_row(
                 &make_tun_route_v6(tun_luid, Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0), 1),
                 &mut installed_routes,
-            );
+            ) {
+                warn!(error = %err, "failed to install Windows IPv6 8000::/1 route");
+            }
         }
 
         if let Some(egress_idx) = cfg.egress_if_index {
@@ -800,13 +898,13 @@ mod windows_route {
             let ok = unsafe {
                 ConvertInterfaceIndexToLuid(egress_idx, &raw mut egress_luid) == NO_ERROR
             };
-            if ok && let Some(next_hop) = detect_egress_gateway_v4(egress_luid) {
+            if ok {
+                let gw_v4 = detect_egress_gateway_v4(egress_luid);
                 for subnet in &cfg.excluded_subnets {
-                    if let IpNet::V4(v4net) = subnet {
-                        if v4net.addr().is_loopback() {
-                            continue;
-                        }
-
+                    if let IpNet::V4(v4net) = subnet
+                        && !v4net.addr().is_loopback()
+                        && let Some(next_hop) = gw_v4
+                    {
                         #[allow(unsafe_code)]
                         let row = unsafe {
                             let mut r: MIB_IPFORWARD_ROW2 = std::mem::zeroed();
@@ -818,15 +916,35 @@ mod windows_route {
                             r.Metric = 1;
                             r
                         };
-                        let _ = install_route_row(&row, &mut installed_routes);
+                        if let Err(err) = install_route_row(&row, &mut installed_routes) {
+                            warn!(subnet = %v4net, error = %err, "failed to install excluded IPv4 route");
+                        }
+                    } else if let IpNet::V6(v6net) = subnet
+                        && !v6net.addr().is_loopback()
+                        && let Some(IpAddr::V6(gw6)) = cfg.egress_gateway
+                    {
+                        #[allow(unsafe_code)]
+                        let row = unsafe {
+                            let mut r: MIB_IPFORWARD_ROW2 = std::mem::zeroed();
+                            InitializeIpForwardEntry(&raw mut r);
+                            r.InterfaceLuid = egress_luid;
+                            r.DestinationPrefix.Prefix = sockaddr_inet_v6(v6net.network());
+                            r.DestinationPrefix.PrefixLength = v6net.prefix_len();
+                            r.NextHop = sockaddr_inet_v6(gw6);
+                            r.Metric = 1;
+                            r
+                        };
+                        if let Err(err) = install_route_row(&row, &mut installed_routes) {
+                            warn!(subnet = %v6net, error = %err, "failed to install excluded IPv6 route");
+                        }
                     }
                 }
             }
         }
 
         if cfg.strict_route {
-            let _ = std::process::Command::new("netsh")
-                .args([
+            for args in [
+                [
                     "advfirewall",
                     "firewall",
                     "add",
@@ -836,10 +954,8 @@ mod windows_route {
                     "action=block",
                     "protocol=UDP",
                     "remoteport=53",
-                ])
-                .output();
-            let _ = std::process::Command::new("netsh")
-                .args([
+                ],
+                [
                     "advfirewall",
                     "firewall",
                     "add",
@@ -849,36 +965,42 @@ mod windows_route {
                     "action=block",
                     "protocol=TCP",
                     "remoteport=53",
-                ])
-                .output();
+                ],
+            ] {
+                match std::process::Command::new("netsh").args(args).output() {
+                    Ok(out) if !out.status.success() => {
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        warn!(error = %stderr.trim(), "failed to add Windows strict DNS firewall rule");
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "failed to execute netsh for strict DNS firewall rule");
+                    }
+                    Ok(_) => {}
+                }
+            }
         }
 
         Ok(WindowsRouteState {
             interface_name: cfg.interface.clone(),
             interface_guid,
             installed_routes,
+            strict_route: cfg.strict_route,
         })
     }
 
     pub(super) fn rollback_windows_routes(state: WindowsRouteState) {
-        let _ = std::process::Command::new("netsh")
-            .args([
-                "advfirewall",
-                "firewall",
-                "delete",
-                "rule",
-                "name=ZurvanStrictDnsBlock",
-            ])
-            .output();
-        let _ = std::process::Command::new("netsh")
-            .args([
-                "advfirewall",
-                "firewall",
-                "delete",
-                "rule",
-                "name=ZurvanStrictDnsBlockTcp",
-            ])
-            .output();
+        if state.strict_route {
+            for name in ["name=ZurvanStrictDnsBlock", "name=ZurvanStrictDnsBlockTcp"] {
+                if let Ok(out) = std::process::Command::new("netsh")
+                    .args(["advfirewall", "firewall", "delete", "rule", name])
+                    .output()
+                    && !out.status.success()
+                {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    warn!(rule = name, error = %stderr.trim(), "failed to delete Windows strict DNS firewall rule");
+                }
+            }
+        }
         for row in state.installed_routes.into_iter().rev() {
             #[allow(unsafe_code)]
             unsafe {
@@ -1094,32 +1216,57 @@ mod macos_route {
                     iface.into(),
                 ];
                 let _ = run_cmd("/sbin/route", &del_args);
-                if run_cmd("/sbin/route", &add_args).is_ok() {
-                    rollback_routes.push(del_args);
+                match run_cmd("/sbin/route", &add_args) {
+                    Ok(()) => rollback_routes.push(del_args),
+                    Err(err) => {
+                        warn!(cidr, error = %err, "failed to install macOS IPv6 TUN route");
+                    }
                 }
             }
         }
 
-        if let Some(IpAddr::V4(gw)) = cfg.egress_gateway {
-            let gw_str = gw.to_string();
+        if let Some(gw_ip) = cfg.egress_gateway {
             for subnet in &cfg.excluded_subnets {
-                if let IpNet::V4(v4net) = subnet {
-                    if v4net.addr().is_loopback() {
-                        continue;
+                match (subnet, gw_ip) {
+                    (IpNet::V4(v4net), IpAddr::V4(gw)) if !v4net.addr().is_loopback() => {
+                        let cidr = format!("{}/{}", v4net.network(), v4net.prefix_len());
+                        let del_args =
+                            vec!["-n".into(), "delete".into(), "-net".into(), cidr.clone()];
+                        let add_args = vec![
+                            "-n".into(),
+                            "add".into(),
+                            "-net".into(),
+                            cidr.clone(),
+                            gw.to_string(),
+                        ];
+                        let _ = run_cmd("/sbin/route", &del_args);
+                        match run_cmd("/sbin/route", &add_args) {
+                            Ok(()) => rollback_routes.push(del_args),
+                            Err(err) => {
+                                warn!(subnet = %cidr, error = %err, "failed to install excluded IPv4 macOS route");
+                            }
+                        }
                     }
-                    let cidr = format!("{}/{}", v4net.network(), v4net.prefix_len());
-                    let del_args = vec!["-n".into(), "delete".into(), "-net".into(), cidr.clone()];
-                    let add_args = vec![
-                        "-n".into(),
-                        "add".into(),
-                        "-net".into(),
-                        cidr,
-                        gw_str.clone(),
-                    ];
-                    let _ = run_cmd("/sbin/route", &del_args);
-                    if run_cmd("/sbin/route", &add_args).is_ok() {
-                        rollback_routes.push(del_args);
+                    (IpNet::V6(v6net), IpAddr::V6(gw)) if !v6net.addr().is_loopback() => {
+                        let cidr = format!("{}/{}", v6net.network(), v6net.prefix_len());
+                        let del_args =
+                            vec!["-n".into(), "delete".into(), "-inet6".into(), cidr.clone()];
+                        let add_args = vec![
+                            "-n".into(),
+                            "add".into(),
+                            "-inet6".into(),
+                            cidr.clone(),
+                            gw.to_string(),
+                        ];
+                        let _ = run_cmd("/sbin/route", &del_args);
+                        match run_cmd("/sbin/route", &add_args) {
+                            Ok(()) => rollback_routes.push(del_args),
+                            Err(err) => {
+                                warn!(subnet = %cidr, error = %err, "failed to install excluded IPv6 macOS route");
+                            }
+                        }
                     }
+                    _ => {}
                 }
             }
         }

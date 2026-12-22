@@ -77,15 +77,29 @@ impl<S: ProxyStream> ProxyStream for HttpUpgradeStream<S> {
     }
 }
 
+fn validate_http_header_value(value: &str, label: &str) -> Result<()> {
+    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(ZurvanError::Protocol(format!(
+            "CRLF/NUL injection rejected in HTTPUpgrade {label}"
+        )));
+    }
+    Ok(())
+}
+
 pub async fn httpupgrade_connect<S: ProxyStream>(
     mut stream: S,
     config: &HttpUpgradeConfig,
 ) -> Result<HttpUpgradeStream<S>> {
+    validate_http_header_value(&config.path, "path")?;
+    validate_http_header_value(&config.host, "host")?;
+    validate_http_header_value(&config.upgrade_token, "upgrade_token")?;
     let mut req = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: {}\r\n",
         config.path, config.host, config.upgrade_token
     );
     for (k, v) in &config.extra_headers {
+        validate_http_header_value(k, "header name")?;
+        validate_http_header_value(v, "header value")?;
         req.push_str(k);
         req.push_str(": ");
         req.push_str(v);
@@ -136,11 +150,18 @@ pub async fn httpupgrade_accept<S: ProxyStream>(
     }
 
     let mut upgrade_val: Option<&str> = None;
+    let mut has_connection_upgrade = false;
     for line in lines {
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("upgrade")
-        {
-            upgrade_val = Some(v.trim());
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("upgrade") {
+                upgrade_val = Some(v.trim());
+            } else if key.eq_ignore_ascii_case("connection")
+                && v.split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+            {
+                has_connection_upgrade = true;
+            }
         }
     }
     let Some(token) = upgrade_val else {
@@ -149,11 +170,25 @@ pub async fn httpupgrade_accept<S: ProxyStream>(
             .await;
         return Err(ZurvanError::Protocol("missing Upgrade header".to_owned()));
     };
+    if !has_connection_upgrade {
+        let _ = stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        return Err(ZurvanError::Protocol(
+            "missing Connection: Upgrade header".to_owned(),
+        ));
+    }
+    if !token.eq_ignore_ascii_case("websocket") {
+        let _ = stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        return Err(ZurvanError::Protocol(format!(
+            "unsupported Upgrade token: '{token}'"
+        )));
+    }
 
-    let resp = format!(
-        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: {token}\r\n\r\n"
-    );
-    stream.write_all(resp.as_bytes()).await?;
+    let resp = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+    stream.write_all(resp).await?;
     stream.flush().await?;
 
     Ok(HttpUpgradeStream {

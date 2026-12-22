@@ -263,10 +263,6 @@ impl RealityServer {
 
         let fields = extract_reality_client_hello_fields(record)?;
 
-        if !self.replay_filter.check_and_insert(&fields.session_id) {
-            return None;
-        }
-
         let shared = self.keypair.diffie_hellman(&fields.x25519_pub);
         let auth_key = derive_reality_auth_key(&shared, &fields.random).ok()?;
 
@@ -278,6 +274,10 @@ impl RealityServer {
         aad[39..71].fill(0);
 
         let payload = open_session_id(&auth_key, &fields.random, &fields.session_id, &aad).ok()?;
+
+        if payload.version != REALITY_PROTO_VERSION {
+            return None;
+        }
 
         let now = unix_now_secs();
         let diff = now.abs_diff(u64::from(payload.timestamp));
@@ -291,6 +291,10 @@ impl RealityServer {
             .iter()
             .any(|allowed| constant_time_eq(allowed, &payload.short_id));
         if !short_id_ok {
+            return None;
+        }
+
+        if !self.replay_filter.check_and_insert(&fields.session_id) {
             return None;
         }
 
@@ -326,7 +330,8 @@ impl RealityClient {
         &self,
         stream: S,
     ) -> Result<(BoxedStream, TlsDirectBypass)> {
-        let utls = UtlsClient::new(UtlsClientOptions::default());
+        let utls = UtlsClient::new(UtlsClientOptions::default())
+            .with_fingerprint(self.config.fingerprint);
         let fut = utls.connect_reality(
             stream,
             &self.config.server_name,
@@ -393,8 +398,11 @@ struct RealityEd25519SigningKey(Arc<dyn rustls::sign::SigningKey>);
 impl rustls::sign::SigningKey for RealityEd25519SigningKey {
     fn choose_scheme(
         &self,
-        _offered: &[rustls::SignatureScheme],
+        offered: &[rustls::SignatureScheme],
     ) -> Option<Box<dyn rustls::sign::Signer>> {
+        if !offered.is_empty() && !offered.contains(&rustls::SignatureScheme::ED25519) {
+            return None;
+        }
         self.0.choose_scheme(&[rustls::SignatureScheme::ED25519])
     }
 

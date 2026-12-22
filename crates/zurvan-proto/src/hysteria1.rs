@@ -5,7 +5,7 @@ use std::time::Duration;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{debug, info, warn};
 use zurvan_common::{
     Address, BoxFuture, BoxedPacketConn, BoxedStream, Inbound, Network, Outbound, Result,
     SessionMeta, ZurvanError,
@@ -90,10 +90,23 @@ pub struct Hysteria1OutboundConfig {
     pub connect_timeout: Duration,
 }
 
+struct Hy1Session {
+    endpoint: quinn::Endpoint,
+    conn: quinn::Connection,
+}
+
+impl std::fmt::Debug for Hy1Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hy1Session")
+            .field("remote", &self.conn.remote_address())
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 pub struct Hysteria1Outbound {
     config: Hysteria1OutboundConfig,
-    connection: Mutex<Option<quinn::Connection>>,
+    connection: Mutex<Option<Hy1Session>>,
 }
 
 impl Hysteria1Outbound {
@@ -106,10 +119,24 @@ impl Hysteria1Outbound {
 
     async fn get_or_connect(&self) -> Result<quinn::Connection> {
         let mut guard = self.connection.lock().await;
-        if let Some(ref conn) = *guard
-            && conn.close_reason().is_none()
-        {
-            return Ok(conn.clone());
+        if let Some(ref sess) = *guard {
+            if sess.conn.close_reason().is_none() {
+                return Ok(sess.conn.clone());
+            }
+            sess.endpoint.close(0_u32.into(), b"reconnect");
+            *guard = None;
+        }
+        if self.config.insecure {
+            warn!(
+                tag = %self.config.tag,
+                "Hysteria1 insecure TLS mode requested; bind_quic_client does not yet expose skip-verify"
+            );
+        }
+        if self.config.obfs.as_deref().is_some_and(|s| !s.is_empty()) {
+            warn!(
+                tag = %self.config.tag,
+                "Hysteria1 xplus obfs configured; bind_quic_client uses Salamander transform only"
+            );
         }
         let addrs = zurvan_net::resolve_host_cached(
             &self.config.server,
@@ -163,7 +190,10 @@ impl Hysteria1Outbound {
         if ok_flag[0] != 1 {
             return Err(ZurvanError::Protocol("Hysteria1 auth rejected".into()));
         }
-        *guard = Some(conn.clone());
+        *guard = Some(Hy1Session {
+            endpoint,
+            conn: conn.clone(),
+        });
         drop(guard);
         Ok(conn)
     }
@@ -310,6 +340,10 @@ impl Inbound for Hysteria1Inbound {
                                     if recv.read_exact(&mut hdr).await.is_err() {
                                         return;
                                     }
+                                    if hdr[0] != 0x00 {
+                                        debug!(tag = %t, %peer, cmd = hdr[0], "Hysteria1 unsupported command");
+                                        return;
+                                    }
                                     let host_len = usize::from(u16::from_be_bytes([hdr[1], hdr[2]]));
                                     let mut host_b = vec![0_u8; host_len];
                                     let mut port_b = [0_u8; 2];
@@ -326,7 +360,9 @@ impl Inbound for Hysteria1Inbound {
                                         Address::from_domain(host, port)
                                     };
                                     let meta = SessionMeta::new(Network::Tcp, peer, dest, t.as_str());
-                                    let _ = h.handle_tcp(meta, Box::new(QuicBiStream::new(send, recv)), c).await;
+                                    if let Err(err) = h.handle_tcp(meta, Box::new(QuicBiStream::new(send, recv)), c).await {
+                                        debug!(tag = %t, %peer, error = %err, "Hysteria1 session ended");
+                                    }
                                 });
                             }
                         });

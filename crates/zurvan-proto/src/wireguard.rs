@@ -13,7 +13,9 @@ use zurvan_common::{
     Address, BoxFuture, BoxedPacketConn, BoxedStream, Host, Outbound, PacketConn, ProxyStream,
     Result, SessionMeta, ZurvanError,
 };
-use zurvan_crypto::{AeadAlgorithm, AeadCipher, SecretKey, X25519Keypair, blake2s_256};
+use zurvan_crypto::{
+    AeadAlgorithm, AeadCipher, SecretKey, X25519Keypair, blake2s_256, constant_time_eq,
+};
 
 pub const WG_TYPE_HANDSHAKE_INIT: u32 = 1;
 pub const WG_TYPE_HANDSHAKE_RESP: u32 = 2;
@@ -283,6 +285,80 @@ fn tai64n_now() -> [u8; 12] {
     out
 }
 
+const WG_REPLAY_WINDOW_SIZE: u64 = 2048;
+const WG_REPLAY_BITMAP_WORDS: usize = 32;
+
+#[derive(Debug)]
+struct WgReplayWindow {
+    last: u64,
+    initialized: bool,
+    bitmap: [u64; WG_REPLAY_BITMAP_WORDS],
+}
+
+impl WgReplayWindow {
+    const fn new() -> Self {
+        Self {
+            last: 0,
+            initialized: false,
+            bitmap: [0; WG_REPLAY_BITMAP_WORDS],
+        }
+    }
+
+    fn is_acceptable(&self, counter: u64) -> bool {
+        if !self.initialized {
+            return true;
+        }
+        if counter > self.last {
+            return true;
+        }
+        let diff = self.last.saturating_sub(counter);
+        if diff >= WG_REPLAY_WINDOW_SIZE {
+            return false;
+        }
+        let word_idx = (diff / 64) as usize;
+        let bit_idx = diff % 64;
+        (self.bitmap[word_idx] & (1_u64 << bit_idx)) == 0
+    }
+
+    fn mark_seen(&mut self, counter: u64) {
+        if !self.initialized {
+            self.initialized = true;
+            self.last = counter;
+            self.bitmap = [0; WG_REPLAY_BITMAP_WORDS];
+            self.bitmap[0] = 1;
+            return;
+        }
+        if counter > self.last {
+            let shift = counter.saturating_sub(self.last);
+            if shift >= WG_REPLAY_WINDOW_SIZE {
+                self.bitmap = [0; WG_REPLAY_BITMAP_WORDS];
+            } else {
+                let word_shift = (shift / 64) as usize;
+                let bit_shift = shift % 64;
+                for i in (0..WG_REPLAY_BITMAP_WORDS).rev() {
+                    let src_idx = i.checked_sub(word_shift);
+                    let mut val = src_idx.map_or(0, |s| self.bitmap[s] << bit_shift);
+                    if bit_shift > 0
+                        && let Some(prev_s) = src_idx.and_then(|s| s.checked_sub(1))
+                    {
+                        val |= self.bitmap[prev_s] >> (64 - bit_shift);
+                    }
+                    self.bitmap[i] = val;
+                }
+            }
+            self.last = counter;
+            self.bitmap[0] |= 1;
+        } else {
+            let diff = self.last.saturating_sub(counter);
+            if diff < WG_REPLAY_WINDOW_SIZE {
+                let word_idx = (diff / 64) as usize;
+                let bit_idx = diff % 64;
+                self.bitmap[word_idx] |= 1_u64 << bit_idx;
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct WgTransportSession {
     send_key: SecretKey<32>,
@@ -290,7 +366,7 @@ pub struct WgTransportSession {
     sender_index: u32,
     receiver_index: u32,
     tx_counter: AtomicU64,
-    rx_max_counter: AtomicU64,
+    replay_window: std::sync::Mutex<WgReplayWindow>,
     reserved: [u8; 3],
     obfs: Option<AmneziaWgObfuscator>,
 }
@@ -347,13 +423,17 @@ impl WgTransportSession {
             standard[14],
             standard[15],
         ]);
-        let max_seen = self.rx_max_counter.load(Ordering::Relaxed);
-        if counter + 2048 < max_seen {
+        if let Ok(guard) = self.replay_window.lock()
+            && !guard.is_acceptable(counter)
+        {
             return Err(ZurvanError::Protocol("WireGuard replay window exceeded".into()));
         }
         let plain = wg_aead_decrypt(self.recv_key.as_bytes(), counter, &standard[16..], &[])?;
-        if counter > max_seen {
-            self.rx_max_counter.store(counter, Ordering::Relaxed);
+        if let Ok(mut guard) = self.replay_window.lock() {
+            if !guard.is_acceptable(counter) {
+                return Err(ZurvanError::Protocol("WireGuard replay detected".into()));
+            }
+            guard.mark_seen(counter);
         }
         standard.fill(0);
         Ok(plain)
@@ -479,6 +559,13 @@ impl WgHandshakeInitiator {
         h = wg_hash2(&h, &tau);
         let _ = wg_aead_decrypt(&k, 0, enc_empty, &h)?;
 
+        let expected_mac1 = wg_mac1(self.static_kp.public_bytes(), &resp[..60]);
+        if !constant_time_eq(&resp[60..76], &expected_mac1) {
+            return Err(ZurvanError::Protocol(
+                "WireGuard handshake response mac1 mismatch".into(),
+            ));
+        }
+
         let (send_key, recv_key) = wg_kdf2(&ck_final, &[]);
         Ok(WgTransportSession {
             send_key: SecretKey::new(send_key),
@@ -486,7 +573,7 @@ impl WgHandshakeInitiator {
             sender_index: self.sender_index,
             receiver_index: responder_idx,
             tx_counter: AtomicU64::new(0),
-            rx_max_counter: AtomicU64::new(0),
+            replay_window: std::sync::Mutex::new(WgReplayWindow::new()),
             reserved: self.reserved,
             obfs: self.obfs,
         })
@@ -498,6 +585,7 @@ pub struct WgHandshakeResponder {
     psk: [u8; 32],
     reserved: [u8; 3],
     obfs: Option<AmneziaWgObfuscator>,
+    last_timestamps: std::sync::Mutex<std::collections::HashMap<[u8; 32], [u8; 12]>>,
 }
 
 impl std::fmt::Debug for WgHandshakeResponder {
@@ -522,6 +610,7 @@ impl WgHandshakeResponder {
             psk: psk.unwrap_or([0_u8; 32]),
             reserved,
             obfs,
+            last_timestamps: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -530,6 +619,16 @@ impl WgHandshakeResponder {
         init: &[u8],
         responder_index: u32,
     ) -> Result<([u8; 92], WgTransportSession)> {
+        let (resp, sess, _peer_pub) = self.handle_initiation_with_peer(init, responder_index, None)?;
+        Ok((resp, sess))
+    }
+
+    pub fn handle_initiation_with_peer(
+        &self,
+        init: &[u8],
+        responder_index: u32,
+        allowed_peers: Option<&[[u8; 32]]>,
+    ) -> Result<([u8; 92], WgTransportSession, [u8; 32])> {
         if init.len() < 148 {
             return Err(ZurvanError::Protocol(
                 "truncated WireGuard handshake initiation".into(),
@@ -540,6 +639,12 @@ impl WgHandshakeResponder {
             return Err(ZurvanError::Protocol(format!(
                 "expected WireGuard handshake initiation (1), got {msg_type}"
             )));
+        }
+        let expected_mac1 = wg_mac1(self.static_kp.public_bytes(), &init[..116]);
+        if !constant_time_eq(&init[116..132], &expected_mac1) {
+            return Err(ZurvanError::Protocol(
+                "WireGuard handshake initiation mac1 mismatch".into(),
+            ));
         }
         let initiator_idx = u32::from_le_bytes([init[4], init[5], init[6], init[7]]);
         let mut init_e = [0_u8; 32];
@@ -560,11 +665,35 @@ impl WgHandshakeResponder {
         let init_static: [u8; 32] = init_static_vec
             .try_into()
             .map_err(|_| ZurvanError::Protocol("invalid WireGuard initiator static key".into()))?;
+        if let Some(allowlist) = allowed_peers
+            && !allowlist.is_empty()
+            && !allowlist.iter().any(|k| constant_time_eq(k, &init_static))
+        {
+            return Err(ZurvanError::Protocol(
+                "WireGuard initiator public key not in allowlist".into(),
+            ));
+        }
         h = wg_hash2(&h, enc_static);
 
         let ss = self.static_kp.diffie_hellman(&init_static);
         let (ck3, k2) = wg_kdf2(&ck2, ss.as_bytes());
-        let _ts = wg_aead_decrypt(&k2, 0, enc_ts, &h)?;
+        let ts_vec = wg_aead_decrypt(&k2, 0, enc_ts, &h)?;
+        let ts: [u8; 12] = ts_vec
+            .try_into()
+            .map_err(|_| ZurvanError::Protocol("invalid WireGuard TAI64N timestamp".into()))?;
+        if let Ok(mut guard) = self.last_timestamps.lock() {
+            if let Some(prev) = guard.get(&init_static)
+                && ts <= *prev
+            {
+                return Err(ZurvanError::Protocol(
+                    "WireGuard handshake initiation timestamp replay detected".into(),
+                ));
+            }
+            if guard.len() >= 4096 {
+                guard.clear();
+            }
+            guard.insert(init_static, ts);
+        }
         h = wg_hash2(&h, enc_ts);
 
         let resp_ephemeral = X25519Keypair::generate();
@@ -599,10 +728,11 @@ impl WgHandshakeResponder {
                 sender_index: responder_index,
                 receiver_index: initiator_idx,
                 tx_counter: AtomicU64::new(0),
-                rx_max_counter: AtomicU64::new(0),
+                replay_window: std::sync::Mutex::new(WgReplayWindow::new()),
                 reserved: self.reserved,
                 obfs: self.obfs,
             },
+            init_static,
         ))
     }
 }
@@ -944,11 +1074,15 @@ struct ActiveWgTunnel {
     tcp_demux: Arc<dashmap::DashMap<u16, tokio::sync::mpsc::Sender<Vec<u8>>>>,
     udp_demux: Arc<dashmap::DashMap<u16, tokio::sync::mpsc::Sender<Vec<u8>>>>,
     demux_task: tokio::task::JoinHandle<()>,
+    keepalive_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for ActiveWgTunnel {
     fn drop(&mut self) {
         self.demux_task.abort();
+        if let Some(ka) = &self.keepalive_task {
+            ka.abort();
+        }
     }
 }
 
@@ -1191,7 +1325,10 @@ impl WireGuardOutbound {
     async fn get_or_connect_tunnel(&self) -> Result<Arc<ActiveWgTunnel>> {
         let mut guard = self.tunnel.lock().await;
         if let Some(ref active) = *guard {
-            return Ok(Arc::clone(active));
+            if !active.demux_task.is_finished() {
+                return Ok(Arc::clone(active));
+            }
+            *guard = None;
         }
 
         let transport: Arc<dyn WgPacketTransport> = if let Some(custom) = &self.custom_transport {
@@ -1265,6 +1402,25 @@ impl WireGuardOutbound {
                 }
             }
         });
+        let keepalive_task = if self.config.peer.keepalive_secs > 0 {
+            let ka_transport = Arc::clone(&transport);
+            let ka_sess = Arc::clone(&session);
+            let ka_secs = u64::from(self.config.peer.keepalive_secs);
+            Some(tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(ka_secs));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    if let Ok(wire) = ka_sess.encrypt_transport_packet(&[])
+                        && ka_transport.send_packet(&wire).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            }))
+        } else {
+            None
+        };
         let active = Arc::new(ActiveWgTunnel {
             transport,
             session,
@@ -1273,6 +1429,7 @@ impl WireGuardOutbound {
             tcp_demux,
             udp_demux,
             demux_task,
+            keepalive_task,
         });
         *guard = Some(Arc::clone(&active));
         drop(guard);
@@ -1389,8 +1546,11 @@ impl Outbound for WireGuardOutbound {
             }
 
             let (client_io, mut bridge_io) = tokio::io::duplex(256 * 1024);
+            let mtu_payload = usize::from(self.config.peer.mtu)
+                .saturating_sub(80)
+                .clamp(256, 1400);
             let task = tokio::spawn(async move {
-                let mut tx_buf = [0_u8; 1200];
+                let mut tx_buf = vec![0_u8; mtu_payload];
                 let mut ooo: std::collections::BTreeMap<u32, Vec<u8>> =
                     std::collections::BTreeMap::new();
                 let mut unacked: std::collections::VecDeque<(u32, Vec<u8>, tokio::time::Instant)> =
@@ -1476,12 +1636,17 @@ impl Outbound for WireGuardOutbound {
                                             break;
                                         }
                                         ack = ack.wrapping_add(seg.payload.len() as u32);
+                                        let mut ooo_write_err = false;
                                         while let Some(chunk) = ooo.remove(&ack) {
                                             let len = chunk.len() as u32;
                                             if bridge_io.write_all(&chunk).await.is_err() {
+                                                ooo_write_err = true;
                                                 break;
                                             }
                                             ack = ack.wrapping_add(len);
+                                        }
+                                        if ooo_write_err {
+                                            break;
                                         }
                                     } else if wg_seq_lt(ack, seg.seq) {
                                         let gap = seg.seq.wrapping_sub(ack);
@@ -1499,12 +1664,17 @@ impl Outbound for WireGuardOutbound {
                                                     break;
                                                 }
                                                 ack = ack.wrapping_add(tail.len() as u32);
+                                                let mut ooo_write_err = false;
                                                 while let Some(chunk) = ooo.remove(&ack) {
                                                     let len = chunk.len() as u32;
                                                     if bridge_io.write_all(&chunk).await.is_err() {
+                                                        ooo_write_err = true;
                                                         break;
                                                     }
                                                     ack = ack.wrapping_add(len);
+                                                }
+                                                if ooo_write_err {
+                                                    break;
                                                 }
                                             }
                                         }

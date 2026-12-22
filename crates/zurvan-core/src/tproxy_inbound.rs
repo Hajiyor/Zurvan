@@ -84,6 +84,7 @@ struct TproxyUdpPacketConn {
     src: SocketAddr,
     orig_dst: SocketAddr,
     rx: Mutex<mpsc::Receiver<Bytes>>,
+    reply_socket: Mutex<Option<Arc<tokio::net::UdpSocket>>>,
     sessions: Arc<DashMap<(SocketAddr, SocketAddr), mpsc::Sender<Bytes>>>,
 }
 
@@ -110,13 +111,22 @@ impl PacketConn for TproxyUdpPacketConn {
 
     fn send_to<'a>(&'a self, buf: &'a [u8], _target: &'a Address) -> BoxFuture<'a, Result<usize>> {
         Box::pin(async move {
-            let opts = UdpSocketOptions {
-                reuse_addr: true,
-                transparent: true,
-                fwmark: Some(0xFF),
-                ..UdpSocketOptions::default()
+            let reply_sock = {
+                let mut guard = self.reply_socket.lock().await;
+                if let Some(existing) = guard.as_ref() {
+                    Arc::clone(existing)
+                } else {
+                    let opts = UdpSocketOptions {
+                        reuse_addr: true,
+                        transparent: true,
+                        fwmark: Some(0xFF),
+                        ..UdpSocketOptions::default()
+                    };
+                    let bound = Arc::new(UdpSocketFactory::new(opts).bind_tokio(self.orig_dst)?);
+                    *guard = Some(Arc::clone(&bound));
+                    bound
+                }
             };
-            let reply_sock = UdpSocketFactory::new(opts).bind_tokio(self.orig_dst)?;
             reply_sock
                 .send_to(buf, self.src)
                 .await
@@ -129,7 +139,12 @@ impl PacketConn for TproxyUdpPacketConn {
     }
 
     fn close(&self) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async { Ok(()) })
+        self.sessions.remove(&(self.src, self.orig_dst));
+        Box::pin(async move {
+            let mut guard = self.reply_socket.lock().await;
+            *guard = None;
+            Ok(())
+        })
     }
 }
 
@@ -271,6 +286,7 @@ impl Inbound for TproxyInbound {
                                     src,
                                     orig_dst,
                                     rx: Mutex::new(rx),
+                                    reply_socket: Mutex::new(None),
                                     sessions: Arc::clone(&sessions),
                                 };
                                 let meta = SessionMeta::new(

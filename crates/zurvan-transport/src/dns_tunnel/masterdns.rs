@@ -3,7 +3,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use dashmap::DashMap;
 use rand::Rng as _;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex, mpsc};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, PollSender};
 use zurvan_common::{Result, ZurvanError};
 use zurvan_crypto::blake3_derive_key;
 use zurvan_net::{UdpSocketFactory, UdpSocketOptions};
@@ -30,6 +30,18 @@ const FLAG_DATA: u8 = 0x01;
 const FLAG_ACK: u8 = 0x02;
 const FLAG_POLL: u8 = 0x04;
 const MASTER_HDR_LEN: usize = 7;
+const MASTER_SALT_LEN: usize = 8;
+const MASTER_SESSION_IDLE: Duration = Duration::from_secs(60);
+
+#[inline]
+const fn seq16_gt(a: u16, b: u16) -> bool {
+    (a.wrapping_sub(b) as i16) > 0
+}
+
+#[inline]
+const fn seq16_ge(a: u16, b: u16) -> bool {
+    (a.wrapping_sub(b) as i16) >= 0
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MasterDnsEncryption {
@@ -74,83 +86,121 @@ impl MasterDnsEncryption {
 struct MasterCipher {
     mode: MasterDnsEncryption,
     key: [u8; 32],
+    nonce_prefix: [u8; 4],
+    nonce_counter: Arc<AtomicU32>,
 }
 
 impl MasterCipher {
     fn new(mode: MasterDnsEncryption, mkey: &str) -> Self {
         let key = blake3_derive_key("zurvan-masterdns-v1", mkey.as_bytes());
-        Self { mode, key }
+        let nonce_prefix: [u8; 4] = rand::random();
+        Self {
+            mode,
+            key,
+            nonce_prefix,
+            nonce_counter: Arc::new(AtomicU32::new(1)),
+        }
     }
 
-    fn nonce_from_hdr(session_id: u8, seq: u16, dir: u8) -> [u8; 12] {
+    fn next_salt(&self) -> [u8; MASTER_SALT_LEN] {
+        let mut salt = [0_u8; MASTER_SALT_LEN];
+        salt[..4].copy_from_slice(&self.nonce_prefix);
+        let ctr = self.nonce_counter.fetch_add(1, Ordering::Relaxed);
+        salt[4..8].copy_from_slice(&ctr.to_be_bytes());
+        salt
+    }
+
+    fn nonce_from_hdr(session_id: u8, seq: u16, dir: u8, salt: &[u8; MASTER_SALT_LEN]) -> [u8; 12] {
         let mut n = [0_u8; 12];
         n[0] = dir;
         n[1] = session_id;
         n[2..4].copy_from_slice(&seq.to_be_bytes());
+        n[4..12].copy_from_slice(salt);
         n
+    }
+
+    fn xor_keystream(&self, nonce: &[u8; 12], data: &mut [u8]) {
+        let mut hasher = blake3::Hasher::new_keyed(&self.key);
+        hasher.update(b"zurvan-masterdns-xor");
+        hasher.update(nonce);
+        let mut xof = hasher.finalize_xof();
+        let mut ks = vec![0_u8; data.len()];
+        xof.fill(&mut ks);
+        for (b, k) in data.iter_mut().zip(ks.iter()) {
+            *b ^= k;
+        }
     }
 
     fn seal(&self, session_id: u8, seq: u16, dir: u8, plaintext: &[u8]) -> Result<Vec<u8>> {
         if plaintext.is_empty() {
             return Ok(Vec::new());
         }
-        let nonce = Self::nonce_from_hdr(session_id, seq, dir);
-        match self.mode {
+        let salt = self.next_salt();
+        let nonce = Self::nonce_from_hdr(session_id, seq, dir, &salt);
+        let body = match self.mode {
             MasterDnsEncryption::Xor => {
                 let mut out = plaintext.to_vec();
-                let mut ks_input = [0_u8; 44];
-                ks_input[..32].copy_from_slice(&self.key);
-                ks_input[32..].copy_from_slice(&nonce);
-                let mask = blake3_derive_key("zurvan-masterdns-xor", &ks_input);
-                for (i, b) in out.iter_mut().enumerate() {
-                    *b ^= mask[i % 32];
-                }
-                Ok(out)
+                self.xor_keystream(&nonce, &mut out);
+                out
             }
             MasterDnsEncryption::ChaCha20Poly1305 => {
                 let c = ChaCha20Poly1305::new_from_slice(&self.key)
                     .map_err(|_| ZurvanError::Protocol("masterdns chacha key err".into()))?;
                 c.encrypt((&nonce).into(), plaintext)
-                    .map_err(|_| ZurvanError::Protocol("masterdns chacha seal err".into()))
+                    .map_err(|_| ZurvanError::Protocol("masterdns chacha seal err".into()))?
             }
             MasterDnsEncryption::Aes128Gcm => {
                 let c = Aes128Gcm::new_from_slice(&self.key[..16])
                     .map_err(|_| ZurvanError::Protocol("masterdns aes128 key err".into()))?;
                 c.encrypt((&nonce).into(), plaintext)
-                    .map_err(|_| ZurvanError::Protocol("masterdns aes128 seal err".into()))
+                    .map_err(|_| ZurvanError::Protocol("masterdns aes128 seal err".into()))?
             }
             MasterDnsEncryption::Aes256Gcm => {
                 let c = Aes256Gcm::new_from_slice(&self.key)
                     .map_err(|_| ZurvanError::Protocol("masterdns aes256 key err".into()))?;
                 c.encrypt((&nonce).into(), plaintext)
-                    .map_err(|_| ZurvanError::Protocol("masterdns aes256 seal err".into()))
+                    .map_err(|_| ZurvanError::Protocol("masterdns aes256 seal err".into()))?
             }
-        }
+        };
+        let mut out = Vec::with_capacity(MASTER_SALT_LEN + body.len());
+        out.extend_from_slice(&salt);
+        out.extend_from_slice(&body);
+        Ok(out)
     }
 
     fn open(&self, session_id: u8, seq: u16, dir: u8, ciphertext: &[u8]) -> Result<Vec<u8>> {
         if ciphertext.is_empty() {
             return Ok(Vec::new());
         }
-        let nonce = Self::nonce_from_hdr(session_id, seq, dir);
+        if ciphertext.len() < MASTER_SALT_LEN {
+            return Err(ZurvanError::Protocol("masterdns ciphertext truncated".into()));
+        }
+        let mut salt = [0_u8; MASTER_SALT_LEN];
+        salt.copy_from_slice(&ciphertext[..MASTER_SALT_LEN]);
+        let body = &ciphertext[MASTER_SALT_LEN..];
+        let nonce = Self::nonce_from_hdr(session_id, seq, dir, &salt);
         match self.mode {
-            MasterDnsEncryption::Xor => self.seal(session_id, seq, dir, ciphertext),
+            MasterDnsEncryption::Xor => {
+                let mut out = body.to_vec();
+                self.xor_keystream(&nonce, &mut out);
+                Ok(out)
+            }
             MasterDnsEncryption::ChaCha20Poly1305 => {
                 let c = ChaCha20Poly1305::new_from_slice(&self.key)
                     .map_err(|_| ZurvanError::Protocol("masterdns chacha key err".into()))?;
-                c.decrypt((&nonce).into(), ciphertext)
+                c.decrypt((&nonce).into(), body)
                     .map_err(|_| ZurvanError::Protocol("masterdns chacha auth failed".into()))
             }
             MasterDnsEncryption::Aes128Gcm => {
                 let c = Aes128Gcm::new_from_slice(&self.key[..16])
                     .map_err(|_| ZurvanError::Protocol("masterdns aes128 key err".into()))?;
-                c.decrypt((&nonce).into(), ciphertext)
+                c.decrypt((&nonce).into(), body)
                     .map_err(|_| ZurvanError::Protocol("masterdns aes128 auth failed".into()))
             }
             MasterDnsEncryption::Aes256Gcm => {
                 let c = Aes256Gcm::new_from_slice(&self.key)
                     .map_err(|_| ZurvanError::Protocol("masterdns aes256 key err".into()))?;
-                c.decrypt((&nonce).into(), ciphertext)
+                c.decrypt((&nonce).into(), body)
                     .map_err(|_| ZurvanError::Protocol("masterdns aes256 auth failed".into()))
             }
         }
@@ -231,12 +281,21 @@ impl ArqEndpoint {
         }
     }
 
-    fn enqueue(&mut self, data: &[u8]) {
-        for chunk in data.chunks(self.mss) {
-            if self.snd_queue.len() < 256 {
-                self.snd_queue.push_back(Bytes::copy_from_slice(chunk));
-            }
+    fn can_enqueue(&self) -> bool {
+        self.snd_queue.len() < 200
+    }
+
+    fn enqueue(&mut self, data: &[u8]) -> Result<()> {
+        let chunks = data.len().div_ceil(self.mss);
+        if self.snd_queue.len().saturating_add(chunks) > 256 {
+            return Err(ZurvanError::LimitExceeded(
+                "masterdns send queue full".into(),
+            ));
         }
+        for chunk in data.chunks(self.mss) {
+            self.snd_queue.push_back(Bytes::copy_from_slice(chunk));
+        }
+        Ok(())
     }
 
     fn next_outgoing(&mut self) -> Result<Option<MasterFrame>> {
@@ -260,7 +319,7 @@ impl ArqEndpoint {
             && let Some(plain) = self.snd_queue.pop_front()
         {
             let seq = self.snd_nxt;
-            self.snd_nxt = self.snd_nxt.wrapping_add(1).max(1);
+            self.snd_nxt = self.snd_nxt.wrapping_add(1);
             let enc = self
                 .cipher
                 .seal(self.session_id, seq, self.dir_send, &plain)?;
@@ -287,19 +346,19 @@ impl ArqEndpoint {
     }
 
     fn on_incoming(&mut self, frame: &MasterFrame) -> Result<Vec<Bytes>> {
-        if frame.ack > 0 {
-            self.in_flight.retain(|&seq, _| seq > frame.ack);
+        if (frame.flags & FLAG_ACK) != 0 {
+            self.in_flight.retain(|&seq, _| seq16_gt(seq, frame.ack));
         }
         let mut delivered = Vec::new();
         if (frame.flags & FLAG_DATA) != 0 && !frame.payload.is_empty() {
             let plain =
                 self.cipher
                     .open(self.session_id, frame.seq, self.dir_recv, &frame.payload)?;
-            if frame.seq >= self.rcv_nxt {
+            if seq16_ge(frame.seq, self.rcv_nxt) && self.rcv_ooo.len() < 256 {
                 self.rcv_ooo.entry(frame.seq).or_insert(Bytes::from(plain));
             }
             while let Some(chunk) = self.rcv_ooo.remove(&self.rcv_nxt) {
-                self.rcv_nxt = self.rcv_nxt.wrapping_add(1).max(1);
+                self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
                 delivered.push(chunk);
             }
         }
@@ -332,7 +391,7 @@ impl MasterDnsConfig {
 
 pub struct MasterDnsStream {
     app_rx: mpsc::Receiver<Bytes>,
-    app_tx: mpsc::Sender<Bytes>,
+    app_tx: PollSender<Bytes>,
     read_buf: BytesMut,
     cancel: CancellationToken,
 }
@@ -358,7 +417,7 @@ impl MasterDnsStream {
             let session_id: u8 = rand::thread_rng().gen_range(1..=254);
             let max_up = max_upstream_payload_bytes(&cfg.domain, cfg.max_qname_len);
             let mss = max_up
-                .saturating_sub(MASTER_HDR_LEN + cfg.encryption.overhead())
+                .saturating_sub(MASTER_HDR_LEN + MASTER_SALT_LEN + cfg.encryption.overhead())
                 .clamp(24, 180);
             let cipher = MasterCipher::new(cfg.encryption, &cfg.mkey);
             let mut arq = ArqEndpoint::new(session_id, true, cipher, mss);
@@ -370,9 +429,12 @@ impl MasterDnsStream {
                 tokio::select! {
                     biased;
                     () = task_cancel.cancelled() => break,
-                    maybe_app = app_out_rx.recv() => {
+                    maybe_app = app_out_rx.recv(), if arq.can_enqueue() => {
                         let Some(data) = maybe_app else { break; };
-                        arq.enqueue(&data);
+                        if let Err(err) = arq.enqueue(&data) {
+                            tracing::warn!(error = %err, "masterdns client enqueue failed");
+                            break;
+                        }
                     }
                     _ = ticker.tick() => {}
                 }
@@ -423,7 +485,7 @@ impl MasterDnsStream {
 
         Self {
             app_rx: app_in_rx,
-            app_tx: app_out_tx,
+            app_tx: PollSender::new(app_out_tx),
             read_buf: BytesMut::new(),
             cancel,
         }
@@ -473,17 +535,22 @@ impl AsyncWrite for MasterDnsStream {
             return Poll::Ready(Ok(0));
         }
         let this = self.get_mut();
-        let slice = &buf[..buf.len().min(8192)];
-        match this.app_tx.try_send(Bytes::copy_from_slice(slice)) {
-            Ok(()) => Poll::Ready(Ok(slice.len())),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
+        match this.app_tx.poll_reserve(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "masterdns stream closed",
             ))),
+            Poll::Ready(Ok(())) => {
+                let slice = &buf[..buf.len().min(8192)];
+                match this.app_tx.send_item(Bytes::copy_from_slice(slice)) {
+                    Ok(()) => Poll::Ready(Ok(slice.len())),
+                    Err(_) => Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "masterdns stream closed",
+                    ))),
+                }
+            }
         }
     }
 
@@ -503,6 +570,7 @@ struct ServerMasterSession {
     arq: Mutex<ArqEndpoint>,
     app_in_tx: mpsc::Sender<Bytes>,
     app_out_rx: Mutex<mpsc::Receiver<Bytes>>,
+    last_activity: Mutex<Instant>,
 }
 
 pub struct MasterDnsServer {
@@ -554,39 +622,81 @@ impl MasterDnsServer {
             ));
         }
 
+        self.sessions.retain(|_, s| {
+            let expired = s
+                .last_activity
+                .try_lock()
+                .is_ok_and(|t| t.elapsed() >= MASTER_SESSION_IDLE);
+            !expired && !s.app_in_tx.is_closed()
+        });
+
         let sess = if let Some(existing) = self.sessions.get(&sid) {
             Arc::clone(existing.value())
         } else {
+            if (frame.flags & FLAG_DATA) == 0 || frame.payload.is_empty() {
+                return Err(ZurvanError::Protocol(
+                    "unauthenticated masterdns frame for unknown session".into(),
+                ));
+            }
+            let auth_cipher = MasterCipher::new(self.cfg.encryption, &self.cfg.mkey);
+            auth_cipher.open(sid, frame.seq, 1, &frame.payload)?;
+            if self.sessions.len() >= 254 {
+                return Err(ZurvanError::LimitExceeded(
+                    "masterdns max concurrent sessions reached".into(),
+                ));
+            }
             let (app_in_tx, app_in_rx) = mpsc::channel::<Bytes>(256);
             let (app_out_tx, app_out_rx) = mpsc::channel::<Bytes>(256);
-            let cipher = MasterCipher::new(self.cfg.encryption, &self.cfg.mkey);
-            let arq = ArqEndpoint::new(sid, false, cipher, 180);
+            let arq = ArqEndpoint::new(sid, false, auth_cipher, 180);
             let s = Arc::new(ServerMasterSession {
                 arq: Mutex::new(arq),
                 app_in_tx,
                 app_out_rx: Mutex::new(app_out_rx),
+                last_activity: Mutex::new(Instant::now()),
             });
             self.sessions.insert(sid, Arc::clone(&s));
             let stream = MasterDnsStream {
                 app_rx: app_in_rx,
-                app_tx: app_out_tx,
+                app_tx: PollSender::new(app_out_tx),
                 read_buf: BytesMut::new(),
                 cancel: self.cancel.child_token(),
             };
-            let _ = self.accept_tx.try_send(stream);
+            if self.accept_tx.try_send(stream).is_err() {
+                self.sessions.remove(&sid);
+                return Err(ZurvanError::LimitExceeded(
+                    "masterdns accept queue full".into(),
+                ));
+            }
             s
         };
 
+        *sess.last_activity.lock().await = Instant::now();
         let mut arq = sess.arq.lock().await;
-        if let Ok(chunks) = arq.on_incoming(&frame) {
-            for ch in chunks {
-                let _ = sess.app_in_tx.try_send(ch);
+        match arq.on_incoming(&frame) {
+            Ok(chunks) => {
+                for ch in chunks {
+                    if let Err(err) = sess.app_in_tx.try_send(ch) {
+                        tracing::warn!(session_id = sid, error = %err, "masterdns server uplink queue drop");
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(session_id = sid, error = %err, "masterdns incoming frame rejected");
+                return Err(err);
             }
         }
         {
             let mut rx = sess.app_out_rx.lock().await;
-            while let Ok(data) = rx.try_recv() {
-                arq.enqueue(&data);
+            while arq.can_enqueue() {
+                match rx.try_recv() {
+                    Ok(data) => {
+                        if let Err(err) = arq.enqueue(&data) {
+                            tracing::warn!(session_id = sid, error = %err, "masterdns server enqueue failed");
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
             }
         }
 

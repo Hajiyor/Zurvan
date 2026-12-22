@@ -15,7 +15,11 @@ pub fn sniff_http_host(buf: &[u8]) -> Option<&str> {
         return None;
     }
 
-    let text = std::str::from_utf8(buf).ok()?;
+    let header_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(buf.len());
+    let text = std::str::from_utf8(&buf[..header_end]).ok()?;
     for line in text.split("\r\n").skip(1) {
         if line.is_empty() {
             break;

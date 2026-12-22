@@ -7,7 +7,7 @@ use std::process::Command;
 use bytes::Bytes;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::Mutex;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use zurvan_common::{Result, ZurvanError};
 
 use crate::device::{TunConfig, TunDevice, validate_tun_config};
@@ -98,6 +98,18 @@ impl LinuxTunDevice {
         };
 
         if cfg.raw_fd.is_none() {
+            if cfg.multi_queue {
+                warn!(
+                    interface = %actual_name,
+                    "multi_queue requested but LinuxTunDevice currently operates in single-queue mode"
+                );
+            }
+            if cfg.gso_offload {
+                warn!(
+                    interface = %actual_name,
+                    "gso_offload requested but IFF_VNET_HDR is disabled because raw IP framing is used"
+                );
+            }
             configure_linux_interface(&actual_name, cfg)?;
         }
 
@@ -178,9 +190,29 @@ fn configure_linux_interface(name: &str, cfg: &TunConfig) -> Result<()> {
     }
 
     if let Some(v6) = cfg.inet6_address {
-        let _ = Command::new("ip")
+        match Command::new("ip")
             .args(["-6", "addr", "replace", &v6.to_string(), "dev", name])
-            .output();
+            .output()
+        {
+            Ok(v6_out) if !v6_out.status.success() => {
+                let stderr = String::from_utf8_lossy(&v6_out.stderr);
+                warn!(
+                    interface = %name,
+                    addr = %v6,
+                    error = %stderr.trim(),
+                    "failed to configure IPv6 address on Linux TUN interface"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    interface = %name,
+                    addr = %v6,
+                    error = %err,
+                    "failed to invoke `ip -6 addr replace` for Linux TUN interface"
+                );
+            }
+            Ok(_) => {}
+        }
     }
     Ok(())
 }

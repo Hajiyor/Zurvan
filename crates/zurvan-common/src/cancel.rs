@@ -78,6 +78,10 @@ pub struct ConnectionCancellation {
 }
 
 impl ConnectionCancellation {
+    pub const fn from_token(session_id: SessionId, token: CancellationToken) -> Self {
+        Self { session_id, token }
+    }
+
     pub const fn session_id(&self) -> SessionId {
         self.session_id
     }

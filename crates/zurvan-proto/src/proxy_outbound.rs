@@ -89,18 +89,24 @@ impl Socks5Outbound {
             0x02 => {
                 let user = self.config.username.as_deref().unwrap_or("");
                 let pass = self.config.password.as_deref().unwrap_or("");
+                let ulen = u8::try_from(user.len()).map_err(|_| {
+                    ZurvanError::Protocol("SOCKS5 username exceeds 255 bytes".into())
+                })?;
+                let plen = u8::try_from(pass.len()).map_err(|_| {
+                    ZurvanError::Protocol("SOCKS5 password exceeds 255 bytes".into())
+                })?;
                 let mut auth_buf = Vec::with_capacity(3 + user.len() + pass.len());
                 auth_buf.push(0x01);
-                auth_buf.push(u8::try_from(user.len()).unwrap_or(255));
-                auth_buf.extend_from_slice(&user.as_bytes()[..user.len().min(255)]);
-                auth_buf.push(u8::try_from(pass.len()).unwrap_or(255));
-                auth_buf.extend_from_slice(&pass.as_bytes()[..pass.len().min(255)]);
+                auth_buf.push(ulen);
+                auth_buf.extend_from_slice(user.as_bytes());
+                auth_buf.push(plen);
+                auth_buf.extend_from_slice(pass.as_bytes());
                 tcp.write_all(&auth_buf).await.map_err(ZurvanError::Io)?;
                 let mut auth_resp = [0_u8; 2];
                 tcp.read_exact(&mut auth_resp)
                     .await
                     .map_err(ZurvanError::Io)?;
-                if auth_resp[1] != 0x00 {
+                if auth_resp[0] != 0x01 || auth_resp[1] != 0x00 {
                     return Err(ZurvanError::Protocol(
                         "SOCKS5 upstream rejected credentials".into(),
                     ));
@@ -203,18 +209,24 @@ impl Socks5Outbound {
             0x02 => {
                 let user = self.config.username.as_deref().unwrap_or("");
                 let pass = self.config.password.as_deref().unwrap_or("");
+                let ulen = u8::try_from(user.len()).map_err(|_| {
+                    ZurvanError::Protocol("SOCKS5 username exceeds 255 bytes".into())
+                })?;
+                let plen = u8::try_from(pass.len()).map_err(|_| {
+                    ZurvanError::Protocol("SOCKS5 password exceeds 255 bytes".into())
+                })?;
                 let mut auth_req = Vec::with_capacity(3 + user.len() + pass.len());
                 auth_req.push(0x01);
-                auth_req.push(user.len().min(255) as u8);
-                auth_req.extend_from_slice(&user.as_bytes()[..user.len().min(255)]);
-                auth_req.push(pass.len().min(255) as u8);
-                auth_req.extend_from_slice(&pass.as_bytes()[..pass.len().min(255)]);
+                auth_req.push(ulen);
+                auth_req.extend_from_slice(user.as_bytes());
+                auth_req.push(plen);
+                auth_req.extend_from_slice(pass.as_bytes());
                 tcp.write_all(&auth_req).await.map_err(ZurvanError::Io)?;
                 let mut auth_resp = [0_u8; 2];
                 tcp.read_exact(&mut auth_resp)
                     .await
                     .map_err(ZurvanError::Io)?;
-                if auth_resp[1] != 0x00 {
+                if auth_resp[0] != 0x01 || auth_resp[1] != 0x00 {
                     return Err(ZurvanError::Protocol(
                         "SOCKS5 UDP ASSOCIATE authentication rejected".into(),
                     ));
@@ -247,10 +259,17 @@ impl Socks5Outbound {
                 let ip = std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]);
                 let port = u16::from_be_bytes([b[4], b[5]]);
                 let resolved_ip = if ip.is_unspecified() {
-                    self.config
-                        .server
-                        .parse::<std::net::IpAddr>()
-                        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+                    if let Ok(parsed) = self.config.server.parse::<std::net::IpAddr>() {
+                        parsed
+                    } else {
+                        let addrs = zurvan_net::resolve_host_cached(
+                            &self.config.server,
+                            port,
+                            self.config.connect_timeout,
+                        )
+                        .await?;
+                        addrs[0].ip()
+                    }
                 } else {
                     std::net::IpAddr::V4(ip)
                 };
@@ -263,7 +282,22 @@ impl Socks5Outbound {
                 oct.copy_from_slice(&b[..16]);
                 let ip = std::net::Ipv6Addr::from(oct);
                 let port = u16::from_be_bytes([b[16], b[17]]);
-                SocketAddr::new(std::net::IpAddr::V6(ip), port)
+                let resolved_ip = if ip.is_unspecified() {
+                    if let Ok(parsed) = self.config.server.parse::<std::net::IpAddr>() {
+                        parsed
+                    } else {
+                        let addrs = zurvan_net::resolve_host_cached(
+                            &self.config.server,
+                            port,
+                            self.config.connect_timeout,
+                        )
+                        .await?;
+                        addrs[0].ip()
+                    }
+                } else {
+                    std::net::IpAddr::V6(ip)
+                };
+                SocketAddr::new(resolved_ip, port)
             }
             0x03 => {
                 let mut len = [0_u8; 1];
@@ -451,6 +485,7 @@ impl HttpOutbound {
 
         let mut resp = Vec::with_capacity(256);
         let mut byte = [0_u8; 1];
+        let mut got_end = false;
         while resp.len() < 4096 {
             let n = stream.read(&mut byte).await.map_err(ZurvanError::Io)?;
             if n == 0 {
@@ -458,8 +493,14 @@ impl HttpOutbound {
             }
             resp.push(byte[0]);
             if resp.ends_with(b"\r\n\r\n") {
+                got_end = true;
                 break;
             }
+        }
+        if !got_end {
+            return Err(ZurvanError::Protocol(
+                "HTTP CONNECT response headers exceeded 4096 bytes".into(),
+            ));
         }
         let head = String::from_utf8_lossy(&resp);
         let status = head

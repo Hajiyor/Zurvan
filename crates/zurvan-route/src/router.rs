@@ -272,7 +272,11 @@ impl CompiledRule {
             let Some(pname) = ctx.process_name else {
                 return false;
             };
-            if !self.process_names.iter().any(|p| p == pname) {
+            if !self
+                .process_names
+                .iter()
+                .any(|p| p == pname || (cfg!(windows) && p.eq_ignore_ascii_case(pname)))
+            {
                 return false;
             }
         }
@@ -469,10 +473,13 @@ impl Router {
             if !rule.matches(ctx) {
                 continue;
             }
-            if let Some(sub_name) = &rule.sub_rule
-                && depth < MAX_SUB_RULE_DEPTH
-                && let Some(nested) = self.sub_rules.get(sub_name)
-            {
+            if let Some(sub_name) = &rule.sub_rule {
+                if depth >= MAX_SUB_RULE_DEPTH {
+                    continue;
+                }
+                let Some(nested) = self.sub_rules.get(sub_name) else {
+                    continue;
+                };
                 if let Some(sub_decision) = self.eval_rules(nested, ctx, depth + 1) {
                     return Some(sub_decision);
                 }

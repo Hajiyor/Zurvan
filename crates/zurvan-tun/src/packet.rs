@@ -58,6 +58,11 @@ pub struct UdpPacketView<'a> {
 }
 
 pub fn parse_ip_packet(raw: &[u8]) -> Result<ParsedPacket<'_>> {
+    let (parsed, _) = parse_ip_packet_with_sack(raw)?;
+    Ok(parsed)
+}
+
+pub(crate) fn parse_ip_packet_with_sack(raw: &[u8]) -> Result<(ParsedPacket<'_>, Vec<(u32, u32)>)> {
     if raw.is_empty() {
         return Err(ZurvanError::Protocol("empty IP packet".into()));
     }
@@ -71,7 +76,7 @@ pub fn parse_ip_packet(raw: &[u8]) -> Result<ParsedPacket<'_>> {
     }
 }
 
-fn parse_ipv4(raw: &[u8]) -> Result<ParsedPacket<'_>> {
+fn parse_ipv4(raw: &[u8]) -> Result<(ParsedPacket<'_>, Vec<(u32, u32)>)> {
     if raw.len() < 20 {
         return Err(ZurvanError::Protocol("truncated IPv4 header".into()));
     }
@@ -79,9 +84,18 @@ fn parse_ipv4(raw: &[u8]) -> Result<ParsedPacket<'_>> {
     if ihl < 20 || raw.len() < ihl {
         return Err(ZurvanError::Protocol("invalid IPv4 IHL".into()));
     }
+    if internet_checksum(&raw[..ihl]) != 0 {
+        return Err(ZurvanError::Protocol("invalid IPv4 header checksum".into()));
+    }
     let total_len = usize::from(u16::from_be_bytes([raw[2], raw[3]]));
     if total_len < ihl || total_len > raw.len() {
         return Err(ZurvanError::Protocol("invalid IPv4 total_length".into()));
+    }
+    let frag_flags_offset = u16::from_be_bytes([raw[6], raw[7]]);
+    if (frag_flags_offset & 0x3FFF) != 0 {
+        return Err(ZurvanError::Protocol(
+            "fragmented IPv4 packets are not supported".into(),
+        ));
     }
     let proto = raw[9];
     let src_ip = IpAddr::V4(Ipv4Addr::new(raw[12], raw[13], raw[14], raw[15]));
@@ -90,7 +104,8 @@ fn parse_ipv4(raw: &[u8]) -> Result<ParsedPacket<'_>> {
     parse_l4(proto, src_ip, dst_ip, l4)
 }
 
-fn parse_ipv6(raw: &[u8]) -> Result<ParsedPacket<'_>> {
+fn parse_ipv6(raw: &[u8]) -> Result<(ParsedPacket<'_>, Vec<(u32, u32)>)> {
+    const MAX_EXT_HEADERS: usize = 16;
     if raw.len() < 40 {
         return Err(ZurvanError::Protocol("truncated IPv6 header".into()));
     }
@@ -98,18 +113,59 @@ fn parse_ipv6(raw: &[u8]) -> Result<ParsedPacket<'_>> {
     if 40 + payload_len > raw.len() {
         return Err(ZurvanError::Protocol("invalid IPv6 payload_length".into()));
     }
-    let next_header = raw[6];
+    let mut next_header = raw[6];
     let mut src_octets = [0_u8; 16];
     let mut dst_octets = [0_u8; 16];
     src_octets.copy_from_slice(&raw[8..24]);
     dst_octets.copy_from_slice(&raw[24..40]);
     let src_ip = IpAddr::V6(Ipv6Addr::from(src_octets));
     let dst_ip = IpAddr::V6(Ipv6Addr::from(dst_octets));
-    let l4 = &raw[40..40 + payload_len];
+    let mut l4 = &raw[40..40 + payload_len];
+    for _ in 0..MAX_EXT_HEADERS {
+        match next_header {
+            0 | 43 | 60 => {
+                if l4.len() < 8 {
+                    return Err(ZurvanError::Protocol(
+                        "truncated IPv6 extension header".into(),
+                    ));
+                }
+                let ext_len = (usize::from(l4[1]) + 1) * 8;
+                if ext_len > l4.len() {
+                    return Err(ZurvanError::Protocol(
+                        "invalid IPv6 extension header length".into(),
+                    ));
+                }
+                next_header = l4[0];
+                l4 = &l4[ext_len..];
+            }
+            44 => {
+                if l4.len() < 8 {
+                    return Err(ZurvanError::Protocol(
+                        "truncated IPv6 fragment header".into(),
+                    ));
+                }
+                let frag_offset = u16::from_be_bytes([l4[2], l4[3]]) & 0xFFF8;
+                let more_fragments = (l4[3] & 0x01) != 0;
+                if frag_offset != 0 || more_fragments {
+                    return Err(ZurvanError::Protocol(
+                        "fragmented IPv6 packets are not supported".into(),
+                    ));
+                }
+                next_header = l4[0];
+                l4 = &l4[8..];
+            }
+            _ => break,
+        }
+    }
     parse_l4(next_header, src_ip, dst_ip, l4)
 }
 
-fn parse_l4(proto: u8, src_ip: IpAddr, dst_ip: IpAddr, l4: &[u8]) -> Result<ParsedPacket<'_>> {
+fn parse_l4(
+    proto: u8,
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+    l4: &[u8],
+) -> Result<(ParsedPacket<'_>, Vec<(u32, u32)>)> {
     match proto {
         PROTO_TCP => {
             if l4.len() < 20 {
@@ -125,18 +181,23 @@ fn parse_l4(proto: u8, src_ip: IpAddr, dst_ip: IpAddr, l4: &[u8]) -> Result<Pars
             }
             let flags = l4[13];
             let window = u16::from_be_bytes([l4[14], l4[15]]);
-            let (mss, wscale) = parse_tcp_options(&l4[20..data_offset]);
-            Ok(ParsedPacket::Tcp(TcpPacketView {
-                src: SocketAddr::new(src_ip, src_port),
-                dst: SocketAddr::new(dst_ip, dst_port),
-                seq,
-                ack,
-                flags,
-                window,
-                mss,
-                wscale,
-                payload: &l4[data_offset..],
-            }))
+            let opts = &l4[20..data_offset];
+            let (mss, wscale) = parse_tcp_options(opts);
+            let (_, sack_blocks) = parse_tcp_sack_options(opts);
+            Ok((
+                ParsedPacket::Tcp(TcpPacketView {
+                    src: SocketAddr::new(src_ip, src_port),
+                    dst: SocketAddr::new(dst_ip, dst_port),
+                    seq,
+                    ack,
+                    flags,
+                    window,
+                    mss,
+                    wscale,
+                    payload: &l4[data_offset..],
+                }),
+                sack_blocks,
+            ))
         }
         PROTO_UDP => {
             if l4.len() < 8 {
@@ -148,11 +209,14 @@ fn parse_l4(proto: u8, src_ip: IpAddr, dst_ip: IpAddr, l4: &[u8]) -> Result<Pars
             if udp_len < 8 || udp_len > l4.len() {
                 return Err(ZurvanError::Protocol("invalid UDP length".into()));
             }
-            Ok(ParsedPacket::Udp(UdpPacketView {
-                src: SocketAddr::new(src_ip, src_port),
-                dst: SocketAddr::new(dst_ip, dst_port),
-                payload: &l4[8..udp_len],
-            }))
+            Ok((
+                ParsedPacket::Udp(UdpPacketView {
+                    src: SocketAddr::new(src_ip, src_port),
+                    dst: SocketAddr::new(dst_ip, dst_port),
+                    payload: &l4[8..udp_len],
+                }),
+                Vec::new(),
+            ))
         }
         PROTO_ICMP | PROTO_ICMPV6 => {
             if l4.len() < 8 {
@@ -162,15 +226,18 @@ fn parse_l4(proto: u8, src_ip: IpAddr, dst_ip: IpAddr, l4: &[u8]) -> Result<Pars
             let code = l4[1];
             let id = u16::from_be_bytes([l4[4], l4[5]]);
             let seq = u16::from_be_bytes([l4[6], l4[7]]);
-            Ok(ParsedPacket::Icmp(IcmpPacketView {
-                src: src_ip,
-                dst: dst_ip,
-                icmp_type,
-                code,
-                id,
-                seq,
-                payload: &l4[8..],
-            }))
+            Ok((
+                ParsedPacket::Icmp(IcmpPacketView {
+                    src: src_ip,
+                    dst: dst_ip,
+                    icmp_type,
+                    code,
+                    id,
+                    seq,
+                    payload: &l4[8..],
+                }),
+                Vec::new(),
+            ))
         }
         other => Err(ZurvanError::Protocol(format!(
             "unsupported IP protocol: {other}"
@@ -424,7 +491,7 @@ fn wrap_ip_packet(src: IpAddr, dst: IpAddr, proto: u8, l4: &[u8]) -> Result<Byte
     }
 }
 
-fn transport_checksum(src: IpAddr, dst: IpAddr, proto: u8, l4: &[u8]) -> Result<u16> {
+pub(crate) fn transport_checksum(src: IpAddr, dst: IpAddr, proto: u8, l4: &[u8]) -> Result<u16> {
     let mut sum: u32 = 0;
     match (src, dst) {
         (IpAddr::V4(s), IpAddr::V4(d)) => {
@@ -450,7 +517,7 @@ fn transport_checksum(src: IpAddr, dst: IpAddr, proto: u8, l4: &[u8]) -> Result<
     Ok(fold_checksum(sum))
 }
 
-fn internet_checksum(data: &[u8]) -> u16 {
+pub(crate) fn internet_checksum(data: &[u8]) -> u16 {
     fold_checksum(add_bytes(0, data))
 }
 

@@ -48,17 +48,19 @@ impl DomainTrie {
     pub fn matches(&self, domain: &str) -> bool {
         let clean = domain.trim_end_matches('.');
         let mut stack_buf = [0_u8; 256];
-        let normalized: &str = if clean.len() <= stack_buf.len() {
+        let normalized: std::borrow::Cow<'_, str> = if clean.len() <= stack_buf.len() {
             for (dst, &src) in stack_buf.iter_mut().zip(clean.as_bytes()) {
                 *dst = src.to_ascii_lowercase();
             }
-            std::str::from_utf8(&stack_buf[..clean.len()]).unwrap_or(clean)
+            std::borrow::Cow::Borrowed(
+                std::str::from_utf8(&stack_buf[..clean.len()]).unwrap_or(clean),
+            )
         } else {
-            clean
+            std::borrow::Cow::Owned(clean.to_ascii_lowercase())
         };
 
         let mut node = &self.root;
-        for label in normalized.rsplit('.') {
+        for label in normalized.as_ref().rsplit('.') {
             if node.suffix_match {
                 return true;
             }

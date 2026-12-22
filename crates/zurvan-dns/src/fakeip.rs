@@ -1,7 +1,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use dashmap::DashMap;
@@ -46,8 +46,10 @@ pub struct FakeIpPool {
 
     domain_to_v4: DashMap<Arc<str>, Ipv4Addr>,
     v4_to_domain: DashMap<Ipv4Addr, Arc<str>>,
+    v4_alloc_lock: Mutex<()>,
     domain_to_v6: DashMap<Arc<str>, Ipv6Addr>,
     v6_to_domain: DashMap<Ipv6Addr, Arc<str>>,
+    v6_alloc_lock: Mutex<()>,
 }
 
 impl FakeIpPool {
@@ -82,8 +84,10 @@ impl FakeIpPool {
             v6_cursor: AtomicU64::new(0),
             domain_to_v4: DashMap::new(),
             v4_to_domain: DashMap::new(),
+            v4_alloc_lock: Mutex::new(()),
             domain_to_v6: DashMap::new(),
             v6_to_domain: DashMap::new(),
+            v6_alloc_lock: Mutex::new(()),
         }
     }
 
@@ -96,6 +100,11 @@ impl FakeIpPool {
 
     pub fn assign_v4(&self, domain: &str) -> Ipv4Addr {
         let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+        if let Some(existing) = self.domain_to_v4.get(normalized.as_str()) {
+            return *existing;
+        }
+
+        let _guard = self.v4_alloc_lock.lock().ok();
         if let Some(existing) = self.domain_to_v4.get(normalized.as_str()) {
             return *existing;
         }
@@ -114,6 +123,11 @@ impl FakeIpPool {
     pub fn assign_v6(&self, domain: &str) -> Option<Ipv6Addr> {
         self.v6_net?;
         let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+        if let Some(existing) = self.domain_to_v6.get(normalized.as_str()) {
+            return Some(*existing);
+        }
+
+        let _guard = self.v6_alloc_lock.lock().ok();
         if let Some(existing) = self.domain_to_v6.get(normalized.as_str()) {
             return Some(*existing);
         }
@@ -177,11 +191,23 @@ impl FakeIpPool {
             let key: Arc<str> = Arc::from(domain_str.to_ascii_lowercase());
             match ip {
                 IpAddr::V4(v4) => {
+                    let offset = u32::from(v4).wrapping_sub(self.v4_base);
+                    if offset < self.v4_capacity {
+                        self.v4_cursor
+                            .fetch_max(offset.saturating_add(1), Ordering::Relaxed);
+                    }
                     self.v4_to_domain.insert(v4, Arc::clone(&key));
                     self.domain_to_v4.insert(key, v4);
                     loaded += 1;
                 }
                 IpAddr::V6(v6) => {
+                    let offset = u128::from(v6).wrapping_sub(self.v6_base);
+                    if let Ok(off64) = u64::try_from(offset)
+                        && off64 < self.v6_capacity
+                    {
+                        self.v6_cursor
+                            .fetch_max(off64.saturating_add(1), Ordering::Relaxed);
+                    }
                     self.v6_to_domain.insert(v6, Arc::clone(&key));
                     self.domain_to_v6.insert(key, v6);
                     loaded += 1;

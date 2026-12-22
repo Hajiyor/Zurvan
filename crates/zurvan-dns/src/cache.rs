@@ -100,13 +100,15 @@ impl DnsCache {
             self.stale_hits.fetch_add(1, Ordering::Relaxed);
             CacheLookup::Stale(entry)
         } else {
+            self.inner.invalidate(key).await;
             self.misses.fetch_add(1, Ordering::Relaxed);
             CacheLookup::Miss
         }
     }
 
     pub async fn insert_positive(&self, key: DnsCacheKey, ips: Vec<IpAddr>, raw_ttl: Duration) {
-        let ttl = raw_ttl.clamp(self.config.min_ttl, self.config.max_ttl);
+        let min_ttl = self.config.min_ttl.min(self.config.max_ttl);
+        let ttl = raw_ttl.clamp(min_ttl, self.config.max_ttl);
         let now = Instant::now();
         let entry = DnsCacheEntry {
             ips,

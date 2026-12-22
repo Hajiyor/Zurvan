@@ -8,11 +8,13 @@ use zurvan_net::{TcpListenerFactory, TcpListenerOptions};
 use zurvan_tls::{RealityAcceptOutcome, RealityServer, TlsServer};
 
 use crate::inbound::SessionHandler;
-use crate::server_transport::{ServerTransport, accept_grpc_h2_streams, accept_server_transport};
+use crate::server_transport::{
+    ServerTransport, accept_grpc_h2_streams, accept_server_transport_with_xhttp_registry,
+};
 use crate::vless::codec::{
     VlessCommand, VlessResponse, VlessUserTable, read_vless_request, write_vless_response,
 };
-use crate::vless::vision::{FLOW_XTLS_RPRX_VISION, VisionStream};
+use crate::vless::vision::{VisionStream, validate_vision_transport};
 use crate::vless::xray_enc::{XrayVlessDecConfig, XrayVlessEncStream};
 
 pub enum VlessServerSecurity {
@@ -112,6 +114,8 @@ impl Inbound for VlessInbound {
         Box::pin(async move {
             let listener =
                 TcpListenerFactory::new(self.listener_options.clone()).bind_tokio(self.listen)?;
+            let xhttp_registry =
+                zurvan_transport::XhttpSessionRegistry::new(zurvan_transport::XhttpConfig::default());
 
             loop {
                 tokio::select! {
@@ -126,6 +130,7 @@ impl Inbound for VlessInbound {
                         let decryption = self.decryption.clone();
                         let finalmask_steps = self.finalmask_steps.clone();
                         let handler = Arc::clone(&self.handler);
+                        let xhttp_reg = Arc::clone(&xhttp_registry);
                         let conn_cancel = cancel.child_token();
 
                         tokio::spawn(async move {
@@ -138,6 +143,7 @@ impl Inbound for VlessInbound {
                                 transport,
                                 decryption,
                                 finalmask_steps,
+                                xhttp_reg,
                                 handler,
                                 conn_cancel,
                             )
@@ -164,6 +170,7 @@ async fn serve_vless_connection(
     transport: ServerTransport,
     decryption: Option<Arc<XrayVlessDecConfig>>,
     finalmask_steps: Vec<zurvan_transport::TcpFinalmaskStep>,
+    xhttp_registry: Arc<zurvan_transport::XhttpSessionRegistry>,
     handler: Arc<dyn SessionHandler>,
     cancel: CancellationToken,
 ) -> Result<()> {
@@ -171,6 +178,14 @@ async fn serve_vless_connection(
         Box::new(tcp)
     } else {
         zurvan_transport::wrap_tcp_finalmask(Box::new(tcp), &finalmask_steps)
+    };
+    let tls_or_reality = !matches!(security.as_ref(), VlessServerSecurity::None);
+    let transport_name = match &transport {
+        ServerTransport::Raw => "tcp",
+        ServerTransport::WebSocket { .. } => "ws",
+        ServerTransport::HttpUpgrade { .. } => "httpupgrade",
+        ServerTransport::Xhttp { .. } => "xhttp",
+        ServerTransport::Grpc { .. } => "grpc",
     };
     let mut stream: BoxedStream = match security.as_ref() {
         VlessServerSecurity::None => raw_stream,
@@ -191,9 +206,18 @@ async fn serve_vless_connection(
             let handler = Arc::clone(&handler);
             let cancel = cancel.child_token();
             async move {
-                if let Err(err) =
-                    serve_vless_stream(tag, peer, sub_stream, users, decryption, handler, cancel)
-                        .await
+                if let Err(err) = serve_vless_stream(
+                    tag,
+                    peer,
+                    sub_stream,
+                    users,
+                    decryption,
+                    "grpc",
+                    tls_or_reality,
+                    handler,
+                    cancel,
+                )
+                .await
                 {
                     debug!(peer = %peer, error = %err, "VLESS gRPC stream ended");
                 }
@@ -202,16 +226,32 @@ async fn serve_vless_connection(
         .await;
     }
 
-    stream = accept_server_transport(stream, &transport).await?;
-    serve_vless_stream(tag, peer, stream, users, decryption, handler, cancel).await
+    stream =
+        accept_server_transport_with_xhttp_registry(stream, &transport, Some(xhttp_registry))
+            .await?;
+    serve_vless_stream(
+        tag,
+        peer,
+        stream,
+        users,
+        decryption,
+        transport_name,
+        tls_or_reality,
+        handler,
+        cancel,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_vless_stream(
     tag: String,
     peer: SocketAddr,
     mut stream: BoxedStream,
     users: Arc<VlessUserTable>,
     decryption: Option<Arc<XrayVlessDecConfig>>,
+    transport_name: &str,
+    tls_or_reality: bool,
     handler: Arc<dyn SessionHandler>,
     cancel: CancellationToken,
 ) -> Result<()> {
@@ -224,13 +264,33 @@ async fn serve_vless_stream(
         .get(&req.uuid)
         .ok_or_else(|| ZurvanError::Protocol("unauthorized VLESS UUID".to_owned()))?;
     let user_id = Arc::clone(&user_entry.name);
+    let user_flow = user_entry.flow.clone();
     match req.command {
         VlessCommand::Tcp => {
             let dest = req.destination.ok_or_else(|| {
                 ZurvanError::InvalidAddress("VLESS request missing destination".to_owned())
             })?;
+            let req_is_vision = matches!(
+                req.addons.flow.as_str(),
+                "xtls-rprx-vision" | "xtls-rprx-vision-udp443"
+            );
+            let use_vision = if req_is_vision {
+                if let Some(ref allowed_flow) = user_flow
+                    && !allowed_flow.is_empty()
+                    && allowed_flow != &req.addons.flow
+                {
+                    return Err(ZurvanError::Protocol(format!(
+                        "VLESS flow mismatch: client requested '{}', user configured '{}'",
+                        req.addons.flow, allowed_flow
+                    )));
+                }
+                validate_vision_transport(&req.addons.flow, transport_name, tls_or_reality)?;
+                true
+            } else {
+                false
+            };
             write_vless_response(&mut stream, &VlessResponse::default()).await?;
-            let final_stream: BoxedStream = if req.addons.flow == FLOW_XTLS_RPRX_VISION {
+            let final_stream: BoxedStream = if use_vision {
                 Box::new(VisionStream::new(stream, req.uuid))
             } else {
                 stream
@@ -372,46 +432,63 @@ impl zurvan_common::PacketConn for VlessXudpInboundConn {
         Box::pin(async move {
             use tokio::io::AsyncReadExt as _;
             let mut stream = self.stream.lock().await;
-            let mut meta_len_buf = [0_u8; 2];
-            stream
-                .read_exact(&mut meta_len_buf)
-                .await
-                .map_err(ZurvanError::Io)?;
-            let meta_len = usize::from(u16::from_be_bytes(meta_len_buf));
-            let mut raw = vec![0_u8; 2 + meta_len];
-            raw[..2].copy_from_slice(&meta_len_buf);
-            if meta_len > 0 {
+            loop {
+                let mut meta_len_buf = [0_u8; 2];
                 stream
-                    .read_exact(&mut raw[2..])
+                    .read_exact(&mut meta_len_buf)
                     .await
                     .map_err(ZurvanError::Io)?;
-            }
-            if raw.len() >= 6 && (raw[5] & 0x01) != 0 {
-                let mut plen_buf = [0_u8; 2];
-                stream
-                    .read_exact(&mut plen_buf)
-                    .await
-                    .map_err(ZurvanError::Io)?;
-                let plen = usize::from(u16::from_be_bytes(plen_buf));
-                raw.extend_from_slice(&plen_buf);
-                let start = raw.len();
-                raw.resize(start + plen, 0);
-                if plen > 0 {
+                let meta_len = usize::from(u16::from_be_bytes(meta_len_buf));
+                let mut raw = vec![0_u8; 2 + meta_len];
+                raw[..2].copy_from_slice(&meta_len_buf);
+                if meta_len > 0 {
                     stream
-                        .read_exact(&mut raw[start..])
+                        .read_exact(&mut raw[2..])
                         .await
                         .map_err(ZurvanError::Io)?;
                 }
+                if raw.len() >= 6 && (raw[5] & 0x01) != 0 {
+                    let mut plen_buf = [0_u8; 2];
+                    stream
+                        .read_exact(&mut plen_buf)
+                        .await
+                        .map_err(ZurvanError::Io)?;
+                    let plen = usize::from(u16::from_be_bytes(plen_buf));
+                    raw.extend_from_slice(&plen_buf);
+                    let start = raw.len();
+                    raw.resize(start + plen, 0);
+                    if plen > 0 {
+                        stream
+                            .read_exact(&mut raw[start..])
+                            .await
+                            .map_err(ZurvanError::Io)?;
+                    }
+                }
+                let (frame, _) = crate::vless::xudp::decode_xudp_frame(&raw)?;
+                if (frame.option & 0x02) != 0 {
+                    return Err(ZurvanError::Protocol(format!(
+                        "XUDP session {} signaled error option",
+                        frame.session_id
+                    )));
+                }
+                match frame.status {
+                    crate::vless::xudp::XudpStatus::End => {
+                        return Err(ZurvanError::Closed("XUDP session closed by peer"));
+                    }
+                    crate::vless::xudp::XudpStatus::KeepAlive => {
+                        continue;
+                    }
+                    crate::vless::xudp::XudpStatus::New | crate::vless::xudp::XudpStatus::Keep => {}
+                }
+                self.last_session_id
+                    .store(frame.session_id, std::sync::atomic::Ordering::Relaxed);
+                let target = frame.destination.unwrap_or_else(|| {
+                    zurvan_common::Address::from_socket_addr(SocketAddr::from(([0, 0, 0, 0], 0)))
+                });
+                let n = frame.payload.len().min(buf.len());
+                buf[..n].copy_from_slice(&frame.payload[..n]);
+                return Ok((n, target));
             }
-            let (frame, _) = crate::vless::xudp::decode_xudp_frame(&raw)?;
-            self.last_session_id
-                .store(frame.session_id, std::sync::atomic::Ordering::Relaxed);
-            let target = frame.destination.unwrap_or_else(|| {
-                zurvan_common::Address::from_socket_addr(SocketAddr::from(([0, 0, 0, 0], 0)))
-            });
-            let n = frame.payload.len().min(buf.len());
-            buf[..n].copy_from_slice(&frame.payload[..n]);
-            Ok((n, target))
         })
     }
 

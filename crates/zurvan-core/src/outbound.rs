@@ -117,6 +117,7 @@ impl CircuitBreaker {
 
 pub struct OutboundManager {
     outbounds: dashmap::DashMap<String, Arc<dyn Outbound>>,
+    selectors: dashmap::DashMap<String, Arc<SelectorOutbound>>,
     breakers: dashmap::DashMap<String, Arc<CircuitBreaker>>,
     detours: dashmap::DashMap<String, String>,
     breaker_cfg: CircuitBreakerConfig,
@@ -135,6 +136,7 @@ impl OutboundManager {
     pub fn new(breaker_cfg: CircuitBreakerConfig) -> Self {
         Self {
             outbounds: dashmap::DashMap::new(),
+            selectors: dashmap::DashMap::new(),
             breakers: dashmap::DashMap::new(),
             detours: dashmap::DashMap::new(),
             breaker_cfg,
@@ -153,6 +155,20 @@ impl OutboundManager {
         if let Some(next_hop) = detour {
             self.detours.insert(tag, next_hop);
         }
+    }
+
+    pub fn register_selector(&self, selector: Arc<SelectorOutbound>, detour: Option<String>) {
+        let tag = selector.tag().to_owned();
+        self.selectors.insert(tag, Arc::clone(&selector));
+        let ob: Arc<dyn Outbound> = selector;
+        self.register_shared(ob, detour);
+    }
+
+    pub fn selectors(&self) -> Vec<(String, Arc<SelectorOutbound>)> {
+        self.selectors
+            .iter()
+            .map(|e| (e.key().clone(), Arc::clone(e.value())))
+            .collect()
     }
 
     pub fn get(&self, tag: &str) -> Option<Arc<dyn Outbound>> {

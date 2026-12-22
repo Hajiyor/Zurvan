@@ -3,7 +3,7 @@ use std::fmt::Debug;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -28,9 +28,53 @@ use crate::quic::{QuicBiStream, QuicOptions, build_transport_config};
 pub const SLIPSTREAM_DEFAULT_ALPN: &str = "picoquic_sample";
 
 const SLIPSTREAM_MAX_PEERS: usize = 1024;
+const SLIPSTREAM_PEER_IDLE_SECS: u64 = 60;
 const FRAG_SINGLE: u8 = 0x00;
 const FRAG_MULTI: u8 = 0x01;
 const FRAG_POLL: u8 = 0x02;
+
+#[inline]
+const fn cid_to_peer_addr(cid: u16) -> SocketAddr {
+    SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(127, 1, (cid >> 8) as u8, (cid & 0xff) as u8)),
+        40_000,
+    )
+}
+
+#[inline]
+fn peer_addr_to_cid(addr: SocketAddr) -> Option<u16> {
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            if oct[0] == 127 && oct[1] == 1 {
+                Some((u16::from(oct[2]) << 8) | u16::from(oct[3]))
+            } else {
+                None
+            }
+        }
+        IpAddr::V6(_) => None,
+    }
+}
+
+struct SlipstreamPeerState {
+    queue: Mutex<VecDeque<Bytes>>,
+    msg_seq: AtomicU8,
+    last_activity_secs: AtomicU64,
+}
+
+impl SlipstreamPeerState {
+    fn new(now_secs: u64) -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::with_capacity(64)),
+            msg_seq: AtomicU8::new(1),
+            last_activity_secs: AtomicU64::new(now_secs),
+        }
+    }
+
+    fn touch(&self, now_secs: u64) {
+        self.last_activity_secs.store(now_secs, Ordering::Relaxed);
+    }
+}
 
 #[derive(Debug)]
 struct FragEntry {
@@ -94,18 +138,24 @@ impl DatagramReassembler {
     }
 }
 
-fn fragment_datagram(msg_id: u8, datagram: &[u8], max_chunk: usize) -> Vec<Vec<u8>> {
+fn fragment_datagram(msg_id: u8, datagram: &[u8], max_chunk: usize) -> Result<Vec<Vec<u8>>> {
     let payload_cap = max_chunk.saturating_sub(4).max(32);
     if datagram.len() < max_chunk {
         let mut out = Vec::with_capacity(1 + datagram.len());
         out.push(FRAG_SINGLE);
         out.extend_from_slice(datagram);
-        return vec![out];
+        return Ok(vec![out]);
     }
     let chunks: Vec<&[u8]> = datagram.chunks(payload_cap).collect();
-    let total = chunks.len().min(32) as u8;
-    let mut frames = Vec::with_capacity(usize::from(total));
-    for (idx, chunk) in chunks.into_iter().take(usize::from(total)).enumerate() {
+    if chunks.len() > 32 {
+        return Err(ZurvanError::LimitExceeded(format!(
+            "slipstream datagram requires {} fragments (max 32)",
+            chunks.len()
+        )));
+    }
+    let total = chunks.len() as u8;
+    let mut frames = Vec::with_capacity(chunks.len());
+    for (idx, chunk) in chunks.into_iter().enumerate() {
         let mut f = Vec::with_capacity(4 + chunk.len());
         f.push(FRAG_MULTI);
         f.push(msg_id);
@@ -114,7 +164,7 @@ fn fragment_datagram(msg_id: u8, datagram: &[u8], max_chunk: usize) -> Vec<Vec<u
         f.extend_from_slice(chunk);
         frames.push(f);
     }
-    frames
+    Ok(frames)
 }
 
 #[derive(Debug)]
@@ -292,7 +342,13 @@ impl SlipstreamClient {
 
                 let frames = if let Some(dgram) = maybe_dgram {
                     let mid = msg_seq.fetch_add(1, Ordering::Relaxed);
-                    fragment_datagram(mid, &dgram, max_up)
+                    match fragment_datagram(mid, &dgram, max_up) {
+                        Ok(f) => f,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "slipstream client datagram too large");
+                            continue;
+                        }
+                    }
                 } else {
                     let mut p = Vec::with_capacity(5);
                     p.push(FRAG_POLL);
@@ -437,7 +493,8 @@ impl SlipstreamServerConfig {
 pub struct SlipstreamServer {
     cfg: SlipstreamServerConfig,
     in_tx: mpsc::Sender<(SocketAddr, Bytes)>,
-    down_queues: Arc<dashmap::DashMap<u16, Arc<Mutex<VecDeque<Bytes>>>>>,
+    down_queues: Arc<dashmap::DashMap<u16, Arc<SlipstreamPeerState>>>,
+    epoch: Instant,
     reassembler: Mutex<DatagramReassembler>,
     accept_rx: Mutex<mpsc::Receiver<QuicBiStream>>,
     cancel: CancellationToken,
@@ -461,8 +518,9 @@ impl SlipstreamServer {
         let (out_tx, mut out_rx) = mpsc::channel::<(SocketAddr, Bytes)>(256);
         let (in_tx, in_rx) = mpsc::channel::<(SocketAddr, Bytes)>(256);
         let (accept_tx, accept_rx) = mpsc::channel::<QuicBiStream>(128);
-        let down_queues: Arc<dashmap::DashMap<u16, Arc<Mutex<VecDeque<Bytes>>>>> =
+        let down_queues: Arc<dashmap::DashMap<u16, Arc<SlipstreamPeerState>>> =
             Arc::new(dashmap::DashMap::new());
+        let epoch = Instant::now();
 
         let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40002);
         let sock = Arc::new(ChannelUdpSocket::new(local_addr, out_tx, in_rx));
@@ -500,7 +558,6 @@ impl SlipstreamServer {
         let dq_ref = Arc::clone(&down_queues);
         let dq_cancel = cancel.clone();
         let max_frag_cap = cfg.max_response_bytes.min(1100).saturating_sub(2);
-        let dq_msg_seq = AtomicU8::new(1);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -508,14 +565,24 @@ impl SlipstreamServer {
                     () = dq_cancel.cancelled() => break,
                     maybe = out_rx.recv() => {
                         let Some((peer, data)) = maybe else { break; };
-                        let cid = peer.port();
-                        let q = dq_ref
+                        let Some(cid) = peer_addr_to_cid(peer) else {
+                            continue;
+                        };
+                        let now_secs = epoch.elapsed().as_secs();
+                        let state = dq_ref
                             .entry(cid)
-                            .or_insert_with(|| Arc::new(Mutex::new(VecDeque::with_capacity(64))))
+                            .or_insert_with(|| Arc::new(SlipstreamPeerState::new(now_secs)))
                             .clone();
-                        let mid = dq_msg_seq.fetch_add(1, Ordering::Relaxed);
-                        let frags = fragment_datagram(mid, &data, max_frag_cap);
-                        let mut guard = q.lock().await;
+                        state.touch(now_secs);
+                        let mid = state.msg_seq.fetch_add(1, Ordering::Relaxed);
+                        let frags = match fragment_datagram(mid, &data, max_frag_cap) {
+                            Ok(f) => f,
+                            Err(err) => {
+                                tracing::warn!(cid, error = %err, "slipstream server datagram too large");
+                                continue;
+                            }
+                        };
+                        let mut guard = state.queue.lock().await;
                         for frag in frags {
                             if guard.len() < 512 {
                                 guard.push_back(Bytes::from(frag));
@@ -564,6 +631,7 @@ impl SlipstreamServer {
             cfg,
             in_tx,
             down_queues,
+            epoch,
             reassembler: Mutex::new(DatagramReassembler::default()),
             accept_rx: Mutex::new(accept_rx),
             cancel,
@@ -586,30 +654,43 @@ impl SlipstreamServer {
             return Err(ZurvanError::Protocol("truncated slipstream query".into()));
         }
         let cid = u16::from_be_bytes([decoded[0], decoded[1]]);
-        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), cid.max(1024));
+        let frame_kind = decoded[2];
+        let peer_addr = cid_to_peer_addr(cid);
+        let now_secs = self.epoch.elapsed().as_secs();
+
+        self.down_queues.retain(|_, st| {
+            let last = st.last_activity_secs.load(Ordering::Relaxed);
+            now_secs.saturating_sub(last) < SLIPSTREAM_PEER_IDLE_SECS
+        });
+
+        let state = if let Some(existing) = self.down_queues.get(&cid) {
+            let st = Arc::clone(existing.value());
+            st.touch(now_secs);
+            st
+        } else {
+            if frame_kind != FRAG_SINGLE && frame_kind != FRAG_MULTI {
+                return build_dns_response(&parsed, DnsRecordType::Txt, &self.cfg.domain, &[]);
+            }
+            if self.down_queues.len() >= SLIPSTREAM_MAX_PEERS {
+                return Err(ZurvanError::LimitExceeded(
+                    "slipstream server max concurrent peers reached".into(),
+                ));
+            }
+            let st = Arc::new(SlipstreamPeerState::new(now_secs));
+            self.down_queues.insert(cid, Arc::clone(&st));
+            st
+        };
 
         if let Some(full) = self.reassembler.lock().await.push(cid, &decoded[2..]) {
-            let _ = self.in_tx.try_send((peer_addr, Bytes::from(full)));
+            if let Err(err) = self.in_tx.try_send((peer_addr, Bytes::from(full))) {
+                tracing::warn!(cid, error = %err, "slipstream server in_tx drop");
+            }
         }
-
-        let peer_port = cid.max(1024);
-        if !self.down_queues.contains_key(&peer_port)
-            && self.down_queues.len() >= SLIPSTREAM_MAX_PEERS
-        {
-            return Err(ZurvanError::LimitExceeded(
-                "slipstream server max concurrent peers reached".into(),
-            ));
-        }
-        let q = self
-            .down_queues
-            .entry(peer_port)
-            .or_insert_with(|| Arc::new(Mutex::new(VecDeque::with_capacity(64))))
-            .clone();
 
         let cap = self.cfg.max_response_bytes.min(1100);
         let mut resp_buf = BytesMut::with_capacity(cap);
         {
-            let mut guard = q.lock().await;
+            let mut guard = state.queue.lock().await;
             while let Some(front) = guard.front() {
                 if resp_buf.len() + 2 + front.len() > cap {
                     break;

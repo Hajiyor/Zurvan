@@ -54,6 +54,7 @@ mod tests {
             tcp_idle_timeout: Duration::from_millis(50),
             udp_idle_timeout: Duration::from_millis(50),
             tcp_mss: 1400,
+            broadcast_v4: None,
         };
         let (stack, mut ch) = TunNetStack::new(cfg);
 
@@ -274,5 +275,121 @@ mod tests {
         }
         writer.await.unwrap();
         assert_eq!(total, 160 * 1024);
+    }
+
+    #[test]
+    fn nat64_round_trip_translates_icmp_udp_and_rejects_oversized() {
+        let nat = Nat64Translator::default();
+        let src4 = Ipv4Addr::new(192, 0, 2, 10);
+        let dst4 = Ipv4Addr::new(198, 51, 100, 20);
+        let big = vec![0_u8; usize::from(u16::MAX) + 1];
+        assert!(nat.try_translate_v4_to_v6_header(src4, dst4, PROTO_UDP, 64, &big).is_err());
+
+        let udp4 = build_udp_packet(
+            SocketAddr::new(IpAddr::V4(src4), 12345),
+            SocketAddr::new(IpAddr::V4(dst4), 53),
+            b"hello",
+        )
+        .unwrap();
+        let pkt6 = nat
+            .try_translate_v4_to_v6_header(src4, dst4, PROTO_UDP, 64, &udp4[20..])
+            .unwrap();
+        let ParsedPacket::Udp(u6) = parse_ip_packet(&pkt6).unwrap() else {
+            panic!("expected UDPv6");
+        };
+        assert_eq!(u6.payload, b"hello");
+
+        let src6 = nat.synthesize_ipv6(src4);
+        let dst6 = nat.synthesize_ipv6(dst4);
+        let pkt4 = nat
+            .translate_v6_to_v4_header(src6, dst6, PROTO_UDP, 64, &pkt6[40..])
+            .unwrap();
+        let ParsedPacket::Udp(u4) = parse_ip_packet(&pkt4).unwrap() else {
+            panic!("expected UDPv4");
+        };
+        assert_eq!(u4.src, SocketAddr::new(IpAddr::V4(src4), 12345));
+        assert_eq!(u4.dst, SocketAddr::new(IpAddr::V4(dst4), 53));
+        assert_eq!(u4.payload, b"hello");
+
+        let mut icmp4 = build_icmp_echo_reply(IpAddr::V4(src4), IpAddr::V4(dst4), 9, 1, b"ok").unwrap();
+        icmp4[20] = 8;
+        let icmp6 = nat
+            .try_translate_v4_to_v6_header(src4, dst4, PROTO_ICMP, 64, &icmp4[20..])
+            .unwrap();
+        let ParsedPacket::Icmp(i6) = parse_ip_packet(&icmp6).unwrap() else {
+            panic!("expected ICMPv6");
+        };
+        assert_eq!(i6.icmp_type, 128);
+        let back4 = nat
+            .translate_v6_to_v4_header(src6, dst6, PROTO_ICMPV6, 64, &icmp6[40..])
+            .unwrap();
+        let ParsedPacket::Icmp(i4) = parse_ip_packet(&back4).unwrap() else {
+            panic!("expected ICMPv4");
+        };
+        assert_eq!(i4.icmp_type, 8);
+    }
+
+    #[test]
+    fn packet_parser_validates_ipv4_checksum_fragments_and_ipv6_ext_headers() {
+        let mut pkt = build_udp_packet(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 1000),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 2000),
+            b"abc",
+        )
+        .unwrap();
+        pkt[10] ^= 0xFF;
+        assert!(parse_ip_packet(&pkt).is_err());
+
+        let src6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let dst6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
+        let base_udp = build_udp_packet(
+            SocketAddr::new(IpAddr::V6(src6), 1000),
+            SocketAddr::new(IpAddr::V6(dst6), 2000),
+            b"ext",
+        )
+        .unwrap();
+        let mut with_ext = Vec::with_capacity(base_udp.len() + 8);
+        with_ext.extend_from_slice(&base_udp[..40]);
+        let ext_payload_len = u16::try_from(base_udp.len() - 40 + 8).unwrap();
+        with_ext[4..6].copy_from_slice(&ext_payload_len.to_be_bytes());
+        with_ext[6] = 0;
+        with_ext.extend_from_slice(&[PROTO_UDP, 0, 0, 0, 0, 0, 0, 0]);
+        with_ext.extend_from_slice(&base_udp[40..]);
+        let ParsedPacket::Udp(view) = parse_ip_packet(&with_ext).unwrap() else {
+            panic!("expected UDPv6 after Hop-by-Hop header");
+        };
+        assert_eq!(view.payload, b"ext");
+    }
+
+    #[tokio::test]
+    async fn tun_stack_rst_returns_connection_reset_and_no_dup_sack_permitted() {
+        let cfg = TunStackConfig {
+            broadcast_v4: Some(Ipv4Addr::new(172, 19, 0, 3)),
+            ..TunStackConfig::default()
+        };
+        let (stack, mut ch) = TunNetStack::new(cfg);
+
+        let cli = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 40000);
+        let bcast = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 3)), 443);
+        let bcast_syn = build_tcp_packet(cli, bcast, 10, 0, tcp_flags::SYN, 65535, &[]).unwrap();
+        stack.ingest_packet(&bcast_syn).unwrap();
+        assert_eq!(stack.active_tcp_flows(), 0);
+
+        let srv = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
+        let syn = build_tcp_packet(cli, srv, 100, 0, tcp_flags::SYN, 65535, &[]).unwrap();
+        stack.ingest_packet(&syn).unwrap();
+        let syn_ack = ch.egress_packets.recv().await.unwrap();
+        let tcp_off = usize::from(syn_ack[0] & 0x0F) * 4;
+        let data_off = usize::from(syn_ack[tcp_off + 12] >> 4) * 4;
+        let opts = &syn_ack[tcp_off + 20..tcp_off + data_off];
+        let sack_perm_count = opts.windows(2).filter(|w| *w == [4, 2]).count();
+        assert_eq!(sack_perm_count, 1);
+
+        let mut stream = ch.tcp_accept.recv().await.unwrap();
+        let rst = build_tcp_packet(cli, srv, 101, 0, tcp_flags::RST, 0, &[]).unwrap();
+        stack.ingest_packet(&rst).unwrap();
+        let mut buf = [0_u8; 16];
+        let err = stream.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
     }
 }

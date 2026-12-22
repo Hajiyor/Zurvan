@@ -350,11 +350,11 @@ pub fn build_dns_response(
                 ));
             }
             DnsRecordType::Caa => {
-                let b32 = base32_encode(payload);
+                let caa_name = encode_query_name(payload, tunnel_domain, 253, false)?;
                 let caa = CAA::new_issue(
                     false,
                     Some(
-                        Name::from_str(&format!("{b32}.{}", tunnel_domain.trim_end_matches('.')))
+                        Name::from_str(&format!("{caa_name}."))
                             .map_err(|e| ZurvanError::Protocol(format!("caa name err: {e}")))?,
                     ),
                     Vec::new(),
@@ -366,8 +366,11 @@ pub fn build_dns_response(
                 framed.extend_from_slice(&(payload.len() as u16).to_be_bytes());
                 framed.extend_from_slice(payload);
                 for (seq, chunk) in framed.chunks(3).enumerate() {
+                    let seq_byte = u8::try_from(seq).map_err(|_| {
+                        ZurvanError::Protocol("A record tunnel payload exceeds 256 records".into())
+                    })?;
                     let mut octets = [0_u8; 4];
-                    octets[0] = seq as u8;
+                    octets[0] = seq_byte;
                     octets[1..=chunk.len()].copy_from_slice(chunk);
                     msg.add_answer(Record::from_rdata(
                         qname.clone(),
@@ -381,8 +384,13 @@ pub fn build_dns_response(
                 framed.extend_from_slice(&(payload.len() as u16).to_be_bytes());
                 framed.extend_from_slice(payload);
                 for (seq, chunk) in framed.chunks(15).enumerate() {
+                    let seq_byte = u8::try_from(seq).map_err(|_| {
+                        ZurvanError::Protocol(
+                            "AAAA record tunnel payload exceeds 256 records".into(),
+                        )
+                    })?;
                     let mut octets = [0_u8; 16];
-                    octets[0] = seq as u8;
+                    octets[0] = seq_byte;
                     octets[1..=chunk.len()].copy_from_slice(chunk);
                     msg.add_answer(Record::from_rdata(
                         qname.clone(),

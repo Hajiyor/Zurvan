@@ -3,7 +3,7 @@ use serde_json::Value;
 use crate::error::{ConfigError, ValidationIssue};
 use crate::schema::{
     BlockMode, Config, FinalmaskTcpStepConfig, FinalmaskUdpNoiseConfig, HappyEyeballsSettings,
-    InboundConfig, InboundSettings, NoResponseFallbackConfig, OutboundConfig,
+    Hysteria2ObfsConfig, InboundConfig, InboundSettings, NoResponseFallbackConfig, OutboundConfig,
     OutboundFinalmaskConfig, OutboundSettings, OutboundSockoptConfig, RealityClientConfig,
     RouteConfig, RouteRuleConfig, RuleAction, RuleSetConfig, TlsClientConfig, TransportConfig,
     XhttpDownloadSettings, XmuxSettings,
@@ -115,11 +115,8 @@ pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> 
                 .or_else(|| item.get("sni"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let tls_cfg = tls_on.then(|| TlsClientConfig {
-                enabled: true,
-                server_name: sni.clone(),
-                ..TlsClientConfig::default()
-            });
+            let tls_cfg = parse_clash_tls(item, tls_on, sni.clone());
+            let transport = parse_clash_transport(item);
 
             let settings = match kind {
                 "vless" => OutboundSettings::Vless {
@@ -135,7 +132,7 @@ pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> 
                         .map(str::to_owned),
                     encryption: None,
                     tls: tls_cfg,
-                    transport: None,
+                    transport,
                 },
                 "vmess" => OutboundSettings::Vmess {
                     server,
@@ -148,7 +145,7 @@ pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> 
                         .and_then(Value::as_str)
                         .map(str::to_owned),
                     tls: tls_cfg,
-                    transport: None,
+                    transport,
                 },
                 "trojan" => OutboundSettings::Trojan {
                     server,
@@ -158,12 +155,8 @@ pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> 
                             .and_then(Value::as_str)
                             .unwrap_or_default(),
                     ),
-                    tls: Some(TlsClientConfig {
-                        enabled: true,
-                        server_name: sni,
-                        ..TlsClientConfig::default()
-                    }),
-                    transport: None,
+                    tls: parse_clash_tls(item, true, sni),
+                    transport,
                 },
                 "ss" => OutboundSettings::Shadowsocks {
                     server,
@@ -179,25 +172,38 @@ pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> 
                             .unwrap_or_default(),
                     ),
                 },
-                "hysteria2" => OutboundSettings::Hysteria2 {
-                    server,
-                    server_port: port,
-                    password: SecretString::new(
-                        item.get("password")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default(),
-                    ),
-                    up_mbps: item.get("up").and_then(Value::as_u64),
-                    down_mbps: item.get("down").and_then(Value::as_u64),
-                    obfs: None,
-                    ports: item.get("ports").and_then(Value::as_str).map(str::to_owned),
-                    hop_interval: None,
-                    tls: Some(TlsClientConfig {
-                        enabled: true,
-                        server_name: sni,
-                        ..TlsClientConfig::default()
-                    }),
-                },
+                "hysteria2" => {
+                    let obfs = item
+                        .get("obfs")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty() && *s != "none")
+                        .map(|k| Hysteria2ObfsConfig {
+                            kind: k.to_owned(),
+                            password: SecretString::new(
+                                item.get("obfs-password")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default(),
+                            ),
+                        });
+                    OutboundSettings::Hysteria2 {
+                        server,
+                        server_port: port,
+                        password: SecretString::new(
+                            item.get("password")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default(),
+                        ),
+                        up_mbps: item.get("up").and_then(parse_mbps_value),
+                        down_mbps: item.get("down").and_then(parse_mbps_value),
+                        obfs,
+                        ports: parse_server_ports(item.get("ports")),
+                        hop_interval: item
+                            .get("hop-interval")
+                            .or_else(|| item.get("hop_interval"))
+                            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(parse_duration_secs))),
+                        tls: parse_clash_tls(item, true, sni),
+                    }
+                }
                 "tuic" => OutboundSettings::Tuic {
                     server,
                     server_port: port,
@@ -213,11 +219,7 @@ pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> 
                         .get("congestion-controller")
                         .and_then(Value::as_str)
                         .map(str::to_owned),
-                    tls: Some(TlsClientConfig {
-                        enabled: true,
-                        server_name: sni,
-                        ..TlsClientConfig::default()
-                    }),
+                    tls: parse_clash_tls(item, true, sni),
                 },
                 "anytls" => OutboundSettings::AnyTls {
                     server,
@@ -227,11 +229,7 @@ pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> 
                             .and_then(Value::as_str)
                             .unwrap_or_default(),
                     ),
-                    tls: Some(TlsClientConfig {
-                        enabled: true,
-                        server_name: sni,
-                        ..TlsClientConfig::default()
-                    }),
+                    tls: parse_clash_tls(item, true, sni),
                 },
                 other => {
                     warnings.push(format!(
@@ -377,7 +375,9 @@ pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> 
                         ..RouteRuleConfig::default()
                     });
                 }
-                _ => {}
+                other => {
+                    warnings.push(format!("Clash rule '{other}' not mapped; skipped"));
+                }
             }
         }
     }
@@ -458,23 +458,51 @@ fn convert_sing_box(root: &Value) -> Result<ConversionResult, ConfigError> {
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
                 },
-                "tun" => InboundSettings::Tun {
-                    interface_name: item
-                        .get("interface_name")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    inet4_address: None,
-                    inet6_address: None,
-                    mtu: item.get("mtu").and_then(Value::as_u64).map(|v| v as u16),
-                    auto_route: item
-                        .get("auto_route")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    strict_route: item
-                        .get("strict_route")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                },
+                "tun" => {
+                    let mut inet4_address = item
+                        .get("inet4_address")
+                        .and_then(parse_first_ipnet);
+                    let mut inet6_address = item
+                        .get("inet6_address")
+                        .and_then(parse_first_ipnet);
+                    if let Some(addrs) = item.get("address").and_then(Value::as_array) {
+                        for a in addrs {
+                            if let Some(s) = a.as_str()
+                                && let Ok(net) = s.parse::<ipnet::IpNet>()
+                            {
+                                match net {
+                                    ipnet::IpNet::V4(_) if inet4_address.is_none() => {
+                                        inet4_address = Some(net);
+                                    }
+                                    ipnet::IpNet::V6(_) if inet6_address.is_none() => {
+                                        inet6_address = Some(net);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    if inet4_address.is_none() && inet6_address.is_none() {
+                        inet4_address = "172.19.0.1/30".parse().ok();
+                    }
+                    InboundSettings::Tun {
+                        interface_name: item
+                            .get("interface_name")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        inet4_address,
+                        inet6_address,
+                        mtu: item.get("mtu").and_then(Value::as_u64).map(|v| v as u16),
+                        auto_route: item
+                            .get("auto_route")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        strict_route: item
+                            .get("strict_route")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    }
+                }
                 other => {
                     warnings.push(format!(
                         "sing-box inbound '{tag}' type '{other}' not directly mapped; skipped"
@@ -523,14 +551,25 @@ fn convert_sing_box(root: &Value) -> Result<ConversionResult, ConfigError> {
                     flow: item.get("flow").and_then(Value::as_str).map(str::to_owned),
                     encryption: None,
                     tls: parse_sb_tls(item.get("tls")),
-                    transport: None,
+                    transport: parse_sb_transport(item.get("transport")),
+                },
+                "vmess" => OutboundSettings::Vmess {
+                    server: str_field(item, "server")?,
+                    server_port: port_field(item, "server_port")?,
+                    uuid: SecretString::new(str_field(item, "uuid")?),
+                    security: item
+                        .get("security")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    tls: parse_sb_tls(item.get("tls")),
+                    transport: parse_sb_transport(item.get("transport")),
                 },
                 "trojan" => OutboundSettings::Trojan {
                     server: str_field(item, "server")?,
                     server_port: port_field(item, "server_port")?,
                     password: SecretString::new(str_field(item, "password")?),
                     tls: parse_sb_tls(item.get("tls")),
-                    transport: None,
+                    transport: parse_sb_transport(item.get("transport")),
                 },
                 "shadowsocks" => OutboundSettings::Shadowsocks {
                     server: str_field(item, "server")?,
@@ -544,9 +583,21 @@ fn convert_sing_box(root: &Value) -> Result<ConversionResult, ConfigError> {
                     password: SecretString::new(str_field(item, "password")?),
                     up_mbps: item.get("up_mbps").and_then(Value::as_u64),
                     down_mbps: item.get("down_mbps").and_then(Value::as_u64),
-                    obfs: None,
-                    ports: item.get("server_ports").and_then(Value::as_str).map(str::to_owned),
-                    hop_interval: None,
+                    obfs: item.get("obfs").and_then(|o| {
+                        let k = o.get("type").and_then(Value::as_str)?;
+                        Some(Hysteria2ObfsConfig {
+                            kind: k.to_owned(),
+                            password: SecretString::new(
+                                o.get("password")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default(),
+                            ),
+                        })
+                    }),
+                    ports: parse_server_ports(item.get("server_ports")),
+                    hop_interval: item
+                        .get("hop_interval")
+                        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(parse_duration_secs))),
                     tls: parse_sb_tls(item.get("tls")),
                 },
                 "tuic" => OutboundSettings::Tuic {
@@ -570,7 +621,9 @@ fn convert_sing_box(root: &Value) -> Result<ConversionResult, ConfigError> {
                 "urltest" => OutboundSettings::UrlTest {
                     outbounds: str_vec_field(item, "outbounds"),
                     url: item.get("url").and_then(Value::as_str).map(str::to_owned),
-                    interval_secs: None,
+                    interval_secs: item
+                        .get("interval")
+                        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(parse_duration_secs))),
                     tolerance_ms: item.get("tolerance").and_then(Value::as_u64),
                 },
                 other => {
@@ -695,7 +748,7 @@ fn convert_sing_box(root: &Value) -> Result<ConversionResult, ConfigError> {
                 .get("auto_detect_interface")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            rules: parse_sb_rules(route.get("rules")),
+            rules: parse_sb_rules(route.get("rules"), &mut warnings),
             rule_sets,
             ..RouteConfig::default()
         };
@@ -881,10 +934,15 @@ fn convert_xray(root: &Value) -> Result<ConversionResult, ConfigError> {
             });
         }
     }
-    if cfg.route.final_outbound.is_none()
-        && let Some(first_out) = cfg.outbounds.first()
-    {
-        cfg.route.final_outbound = Some(first_out.tag.clone());
+    if cfg.route.final_outbound.is_none() {
+        let default_out = cfg
+            .outbounds
+            .iter()
+            .find(|o| !matches!(o.settings, OutboundSettings::Block { .. }))
+            .or_else(|| cfg.outbounds.first());
+        if let Some(out) = default_out {
+            cfg.route.final_outbound = Some(out.tag.clone());
+        }
     }
 
     Ok(ConversionResult {
@@ -996,6 +1054,7 @@ fn parse_xray_tls(stream: Option<&Value>) -> Option<TlsClientConfig> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_xray_transport(stream: Option<&Value>) -> Option<TransportConfig> {
     let s = stream?;
     match s.get("network").and_then(Value::as_str) {
@@ -1084,6 +1143,65 @@ fn parse_xray_transport(stream: Option<&Value>) -> Option<TransportConfig> {
                     .map(str::to_owned),
             })
         }
+        Some("httpupgrade") => {
+            let h = s.get("httpupgradeSettings");
+            Some(TransportConfig::HttpUpgrade {
+                path: h
+                    .and_then(|v| v.get("path"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                host: h
+                    .and_then(|v| v.get("host"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            })
+        }
+        Some("mkcp" | "kcp") => {
+            let k = s.get("kcpSettings");
+            Some(TransportConfig::Mkcp {
+                mtu: k
+                    .and_then(|v| v.get("mtu"))
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok()),
+                tti_ms: k
+                    .and_then(|v| v.get("tti"))
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok()),
+                uplink_capacity_mbps: k
+                    .and_then(|v| v.get("uplinkCapacity"))
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok()),
+                downlink_capacity_mbps: k
+                    .and_then(|v| v.get("downlinkCapacity"))
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok()),
+                congestion: k
+                    .and_then(|v| v.get("congestion"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                seed: k
+                    .and_then(|v| v.get("seed"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            })
+        }
+        Some("meek") => {
+            let m = s.get("meekSettings");
+            Some(TransportConfig::Meek {
+                url: m
+                    .and_then(|v| v.get("url"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                host: m
+                    .and_then(|v| v.get("host"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                path: m
+                    .and_then(|v| v.get("path"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            })
+        }
         _ => None,
     }
 }
@@ -1105,7 +1223,172 @@ fn parse_duration_secs(s: &str) -> Option<u64> {
     trimmed.parse::<u64>().ok()
 }
 
-fn parse_sb_rules(rules: Option<&Value>) -> Vec<RouteRuleConfig> {
+fn parse_clash_tls(item: &Value, enabled: bool, sni: Option<String>) -> Option<TlsClientConfig> {
+    if !enabled {
+        return None;
+    }
+    let reality = item.get("reality-opts").and_then(|r| {
+        let pk = r.get("public-key").and_then(Value::as_str)?;
+        Some(RealityClientConfig {
+            enabled: true,
+            public_key: pk.to_owned(),
+            short_id: r
+                .get("short-id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(SecretString::new),
+        })
+    });
+    Some(TlsClientConfig {
+        enabled: true,
+        server_name: sni,
+        alpn: str_vec_field(item, "alpn"),
+        fingerprint: item
+            .get("client-fingerprint")
+            .or_else(|| item.get("fingerprint"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        insecure: item
+            .get("skip-cert-verify")
+            .or_else(|| item.get("insecure"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        ech: false,
+        reality,
+    })
+}
+
+fn parse_clash_transport(item: &Value) -> Option<TransportConfig> {
+    match item.get("network").and_then(Value::as_str) {
+        Some("ws") => {
+            let opts = item.get("ws-opts");
+            Some(TransportConfig::Ws {
+                path: opts
+                    .and_then(|o| o.get("path"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                host: opts
+                    .and_then(|o| o.pointer("/headers/Host").or_else(|| o.pointer("/headers/host")))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                early_data_header: opts
+                    .and_then(|o| o.get("early-data-header-name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                max_early_data: opts
+                    .and_then(|o| o.get("max-early-data"))
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok()),
+            })
+        }
+        Some("grpc") => {
+            let opts = item.get("grpc-opts");
+            Some(TransportConfig::Grpc {
+                service_name: opts
+                    .and_then(|o| o.get("grpc-service-name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            })
+        }
+        Some("http" | "h2") => {
+            let opts = item.get("http-opts").or_else(|| item.get("h2-opts"));
+            Some(TransportConfig::TcpHttp {
+                path: opts
+                    .and_then(|o| o.get("path"))
+                    .and_then(|v| {
+                        v.as_str()
+                            .or_else(|| v.as_array().and_then(|a| a.first()).and_then(Value::as_str))
+                    })
+                    .map(str::to_owned),
+                host: opts
+                    .and_then(|o| {
+                        o.get("host")
+                            .or_else(|| o.pointer("/headers/Host"))
+                            .or_else(|| o.pointer("/headers/host"))
+                    })
+                    .and_then(|v| {
+                        v.as_str()
+                            .or_else(|| v.as_array().and_then(|a| a.first()).and_then(Value::as_str))
+                    })
+                    .map(str::to_owned),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn parse_sb_transport(val: Option<&Value>) -> Option<TransportConfig> {
+    let t = val?;
+    match t.get("type").and_then(Value::as_str) {
+        Some("ws") => Some(TransportConfig::Ws {
+            path: t.get("path").and_then(Value::as_str).map(str::to_owned),
+            host: t
+                .pointer("/headers/Host")
+                .or_else(|| t.pointer("/headers/host"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            early_data_header: t
+                .get("early_data_header_name")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            max_early_data: t
+                .get("max_early_data")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok()),
+        }),
+        Some("httpupgrade") => Some(TransportConfig::HttpUpgrade {
+            path: t.get("path").and_then(Value::as_str).map(str::to_owned),
+            host: t.get("host").and_then(Value::as_str).map(str::to_owned),
+        }),
+        Some("grpc") => Some(TransportConfig::Grpc {
+            service_name: t
+                .get("service_name")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        }),
+        Some("http") => Some(TransportConfig::TcpHttp {
+            path: t.get("path").and_then(Value::as_str).map(str::to_owned),
+            host: t
+                .get("host")
+                .and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.as_array().and_then(|a| a.first()).and_then(Value::as_str))
+                })
+                .map(str::to_owned),
+        }),
+        _ => None,
+    }
+}
+
+fn parse_first_ipnet(val: &Value) -> Option<ipnet::IpNet> {
+    match val {
+        Value::String(s) => s.parse().ok(),
+        Value::Array(arr) => arr.iter().filter_map(Value::as_str).find_map(|s| s.parse().ok()),
+        _ => None,
+    }
+}
+
+fn parse_server_ports(val: Option<&Value>) -> Option<String> {
+    match val? {
+        Value::String(s) => (!s.trim().is_empty()).then(|| s.clone()),
+        Value::Array(arr) => {
+            let parts: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+            (!parts.is_empty()).then(|| parts.join(","))
+        }
+        _ => None,
+    }
+}
+
+fn parse_mbps_value(val: &Value) -> Option<u64> {
+    if let Some(n) = val.as_u64() {
+        return Some(n);
+    }
+    let s = val.as_str()?.trim();
+    let digits: String = s.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u64>().ok()
+}
+
+fn parse_sb_rules(rules: Option<&Value>, warnings: &mut Vec<String>) -> Vec<RouteRuleConfig> {
     let Some(arr) = rules.and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -1125,11 +1408,17 @@ fn parse_sb_rules(rules: Option<&Value>) -> Vec<RouteRuleConfig> {
             "sniff" => (RuleAction::Sniff, String::new()),
             "resolve" => (RuleAction::Resolve, String::new()),
             "hijack-dns" => (RuleAction::Route, "dns-out".to_owned()),
-            _ => {
+            "route" => {
                 let Some(ob) = r.get("outbound").and_then(Value::as_str) else {
                     continue;
                 };
                 (RuleAction::Route, ob.to_owned())
+            }
+            other => {
+                warnings.push(format!(
+                    "sing-box route rule action '{other}' not mapped; skipped"
+                ));
+                continue;
             }
         };
         let ports: Vec<u16> = match r.get("port") {
@@ -1203,8 +1492,8 @@ fn parse_range_or_usize(v: &Value) -> Option<usize> {
     }
     if let Some(obj) = v.as_object() {
         return obj
-            .get("to")
-            .or_else(|| obj.get("from"))
+            .get("from")
+            .or_else(|| obj.get("to"))
             .and_then(Value::as_u64)
             .and_then(|n| usize::try_from(n).ok());
     }
@@ -1221,8 +1510,8 @@ fn parse_range_or_u64(v: &Value) -> Option<u64> {
     }
     if let Some(obj) = v.as_object() {
         return obj
-            .get("to")
-            .or_else(|| obj.get("from"))
+            .get("from")
+            .or_else(|| obj.get("to"))
             .and_then(Value::as_u64);
     }
     None

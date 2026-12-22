@@ -609,7 +609,9 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
             cache_capacity: 8192,
             fakeip: None,
         });
-        if dns.fakeip.is_none() {
+        if let Some(existing) = &mut dns.fakeip {
+            existing.enabled = true;
+        } else {
             dns.fakeip = Some(zurvan_config::FakeIpConfig {
                 enabled: true,
                 inet4_range: "198.18.0.0/15".parse().unwrap_or_else(|_| unreachable!()),
@@ -667,7 +669,7 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
 
     let default_workers = std::thread::available_parallelism()
         .map_or(2, std::num::NonZeroUsize::get)
-        .clamp(2, 4);
+        .clamp(2, 16);
     let workers = std::env::var("ZURVAN_WORKERS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -719,11 +721,30 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
             if let Some(addr) = runtime_services.rest_addr {
                 println!("Control Plane / Clash / Metrics API listening on {addr}");
             }
+            if let Some(addr) = runtime_services.metrics_addr {
+                println!("Metrics API listening on {addr}");
+            }
             if let Some(addr) = runtime_services.grpc_addr {
                 println!("V2Ray Protobuf gRPC API listening on {addr}");
             }
             if let Some(addr) = runtime_services.ssm_addr {
                 println!("SSM HTTP API listening on {addr}");
+            }
+        }
+        #[cfg(not(feature = "full"))]
+        {
+            let has_apis_or_services = cfg.api.is_some()
+                || cfg.experimental.v2ray_api.is_some()
+                || cfg
+                    .experimental
+                    .cache_file
+                    .as_ref()
+                    .is_some_and(|c| c.enabled)
+                || !cfg.services.is_empty();
+            if has_apis_or_services {
+                tracing::warn!(
+                    "built without `full` feature (lite profile); APIs, services, and cache_file are disabled"
+                );
             }
         }
 
@@ -854,6 +875,62 @@ fn cmd_check(config: &PathBuf, format: Option<FormatArg>, dump_redacted: bool) -
     }
 }
 
+fn v4_range_to_cidrs(mut lo: u32, hi: u32) -> Vec<String> {
+    let mut out = Vec::new();
+    if lo > hi {
+        return out;
+    }
+    loop {
+        let max_align = if lo == 0 { 32 } else { lo.trailing_zeros() };
+        let remaining = u64::from(hi) - u64::from(lo) + 1;
+        let max_size = remaining.ilog2();
+        let host_bits = max_align.min(max_size);
+        let prefix = 32 - host_bits;
+        out.push(format!("{}/{}", std::net::Ipv4Addr::from(lo), prefix));
+        if host_bits == 32 {
+            break;
+        }
+        let step = 1_u64 << host_bits;
+        let next = u64::from(lo) + step;
+        if next > u64::from(hi) || next > u64::from(u32::MAX) {
+            break;
+        }
+        lo = next as u32;
+    }
+    out
+}
+
+fn v6_range_to_cidrs(mut lo: u128, hi: u128) -> Vec<String> {
+    let mut out = Vec::new();
+    if lo > hi {
+        return out;
+    }
+    loop {
+        let max_align = if lo == 0 { 128 } else { lo.trailing_zeros() };
+        let diff = hi - lo;
+        let max_size = if diff == u128::MAX {
+            128
+        } else {
+            (diff + 1).ilog2()
+        };
+        let host_bits = max_align.min(max_size);
+        let prefix = 128 - host_bits;
+        out.push(format!("{}/{}", std::net::Ipv6Addr::from(lo), prefix));
+        if host_bits == 128 {
+            break;
+        }
+        let step = 1_u128 << host_bits;
+        let Some(next) = lo.checked_add(step) else {
+            break;
+        };
+        if next > hi {
+            break;
+        }
+        lo = next;
+    }
+    out
+}
+
 fn cmd_decompile_rules(input: &PathBuf, output: &PathBuf) -> ExitCode {
     let raw = match std::fs::read(input) {
         Ok(b) => b,
@@ -871,12 +948,12 @@ fn cmd_decompile_rules(input: &PathBuf, output: &PathBuf) -> ExitCode {
     let mut cidrs: Vec<String> = data
         .v4_ranges
         .iter()
-        .map(|(lo, hi)| format!("{}-{}", std::net::Ipv4Addr::from(*lo), std::net::Ipv4Addr::from(*hi)))
+        .flat_map(|(lo, hi)| v4_range_to_cidrs(*lo, *hi))
         .collect();
     cidrs.extend(
         data.v6_ranges
             .iter()
-            .map(|(lo, hi)| format!("{}-{}", std::net::Ipv6Addr::from(*lo), std::net::Ipv6Addr::from(*hi))),
+            .flat_map(|(lo, hi)| v6_range_to_cidrs(*lo, *hi)),
     );
     let doc = serde_json::json!({
         "version": 2,
@@ -1120,7 +1197,7 @@ fn cmd_ping(
 
     let default_workers = std::thread::available_parallelism()
         .map_or(2, std::num::NonZeroUsize::get)
-        .clamp(2, 4);
+        .clamp(2, 16);
     let workers = std::env::var("ZURVAN_WORKERS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -1168,6 +1245,11 @@ fn cmd_ping(
             Vec::new()
         };
 
+        let total_probes = tcp_results.len() + real_results.len();
+        let tcp_ok = tcp_results.iter().any(|r| r.avg_ms.is_some());
+        let real_ok = real_results.iter().any(|r| r.rtt_ms.is_some());
+        let any_ok = tcp_ok || real_ok;
+
         if as_json {
             let payload = serde_json::json!({
                 "tcp": tcp_results,
@@ -1177,7 +1259,11 @@ fn cmd_ping(
                 "{}",
                 serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_owned())
             );
-            return ExitCode::SUCCESS;
+            return if total_probes > 0 && !any_ok {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            };
         }
 
         if !tcp_results.is_empty() {
@@ -1227,7 +1313,11 @@ fn cmd_ping(
             }
         }
 
-        ExitCode::SUCCESS
+        if total_probes > 0 && !any_ok {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        }
     });
 
     rt.shutdown_background();
@@ -1540,11 +1630,12 @@ fn cmd_keygen(kind: KeygenKind) -> ExitCode {
     }
     if matches!(kind, KeygenKind::All | KeygenKind::Mlkem768) {
         let kp = zurvan_crypto::MlKem768Keypair::generate();
-        println!(
-            "mlkem768_ek_len : {} bytes ({}...)",
-            kp.encapsulation_key_bytes().len(),
-            &URL_SAFE_NO_PAD.encode(kp.encapsulation_key_bytes())[..32]
-        );
+        let ek = kp.encapsulation_key_bytes();
+        let dk = kp.decapsulation_key_bytes();
+        println!("mlkem768_ek_len : {} bytes", ek.len());
+        println!("mlkem768_ek     : {}", URL_SAFE_NO_PAD.encode(&ek));
+        println!("mlkem768_dk_len : {} bytes", dk.len());
+        println!("mlkem768_dk     : {}", URL_SAFE_NO_PAD.encode(&dk));
     }
     if matches!(kind, KeygenKind::All | KeygenKind::Vlessenc) {
         let kp = zurvan_crypto::X25519Keypair::generate();
@@ -1589,11 +1680,12 @@ fn cmd_dns_probe(domain: &str, resolvers_csv: &str, timeout_ms: u64) -> ExitCode
         eprintln!("no resolvers provided");
         return ExitCode::FAILURE;
     }
-    rt.block_on(async move {
+    let any_ok = rt.block_on(async move {
         println!(
             "Probing DNS tunnel zone '{domain}' across {} resolver(s)...",
             raw_list.len()
         );
+        let mut succeeded = false;
         for raw in raw_list {
             match zurvan_transport::dns_tunnel::DnsResolverEndpoint::parse(raw) {
                 Ok(ep) => {
@@ -1602,6 +1694,9 @@ fn cmd_dns_probe(domain: &str, resolvers_csv: &str, timeout_ms: u64) -> ExitCode
                             &ep, domain, timeout,
                         )
                         .await;
+                    if report.rtt_ms.is_some() {
+                        succeeded = true;
+                    }
                     let rrs: Vec<&str> = report.supported_rr.iter().map(|r| r.as_str()).collect();
                     let rtt = report
                         .rtt_ms
@@ -1619,6 +1714,11 @@ fn cmd_dns_probe(domain: &str, resolvers_csv: &str, timeout_ms: u64) -> ExitCode
                 }
             }
         }
+        succeeded
     });
-    ExitCode::SUCCESS
+    if any_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }

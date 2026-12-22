@@ -1,14 +1,17 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dashmap::DashMap;
 use rand::Rng as _;
 use tokio::sync::{Mutex, mpsc};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, PollSender};
 use zurvan_common::{Result, ZurvanError};
+
+const MAX_XHTTP_POST_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum XhttpMode {
@@ -73,7 +76,27 @@ struct XmuxEntry {
     sender: h2::client::SendRequest<Bytes>,
     created: Instant,
     requests: usize,
-    active: usize,
+    active: Arc<AtomicUsize>,
+}
+
+#[derive(Debug)]
+pub struct XmuxLease {
+    sender: h2::client::SendRequest<Bytes>,
+    active: Arc<AtomicUsize>,
+}
+
+impl Deref for XmuxLease {
+    type Target = h2::client::SendRequest<Bytes>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.sender
+    }
+}
+
+impl Drop for XmuxLease {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Debug)]
@@ -94,6 +117,62 @@ impl XmuxPool {
         &self.config
     }
 
+    pub async fn acquire_lease<F, Fut>(&self, dial: F) -> Result<XmuxLease>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<h2::client::SendRequest<Bytes>>>,
+    {
+        let mut guard = self.entries.lock().await;
+        let max_age = self.config.h_max_reusable_secs;
+        let max_req = self.config.h_max_request_times;
+        let max_reuse = self.config.c_max_reuse_times;
+        guard.retain(|e| {
+            let age_ok = max_age == 0 || e.created.elapsed().as_secs() < max_age;
+            let req_ok = max_req == 0 || e.requests < max_req;
+            let reuse_ok = max_reuse == 0 || e.requests < max_reuse;
+            let in_use = e.active.load(Ordering::Acquire) > 0;
+            in_use || (age_ok && req_ok && reuse_ok)
+        });
+
+        let max_conc = self.config.max_concurrency.max(1);
+        if let Some(entry) = guard
+            .iter_mut()
+            .find(|e| e.active.load(Ordering::Acquire) < max_conc)
+        {
+            let age_ok = max_age == 0 || entry.created.elapsed().as_secs() < max_age;
+            let req_ok = max_req == 0 || entry.requests < max_req;
+            let reuse_ok = max_reuse == 0 || entry.requests < max_reuse;
+            if age_ok && req_ok && reuse_ok {
+                entry.requests += 1;
+                entry.active.fetch_add(1, Ordering::AcqRel);
+                return Ok(XmuxLease {
+                    sender: entry.sender.clone(),
+                    active: Arc::clone(&entry.active),
+                });
+            }
+        }
+
+        let max_conns = self.config.max_connections.max(1);
+        drop(guard);
+        let sender = dial().await?;
+        let active = Arc::new(AtomicUsize::new(1));
+        let mut guard = self.entries.lock().await;
+        if guard.len() >= max_conns
+            && let Some(evict_idx) = guard
+                .iter()
+                .position(|e| e.active.load(Ordering::Acquire) == 0)
+        {
+            guard.remove(evict_idx);
+        }
+        guard.push(XmuxEntry {
+            sender: sender.clone(),
+            created: Instant::now(),
+            requests: 1,
+            active: Arc::clone(&active),
+        });
+        Ok(XmuxLease { sender, active })
+    }
+
     pub async fn acquire_or_insert<F, Fut>(&self, dial: F) -> Result<h2::client::SendRequest<Bytes>>
     where
         F: FnOnce() -> Fut,
@@ -107,28 +186,40 @@ impl XmuxPool {
             let age_ok = max_age == 0 || e.created.elapsed().as_secs() < max_age;
             let req_ok = max_req == 0 || e.requests < max_req;
             let reuse_ok = max_reuse == 0 || e.requests < max_reuse;
-            age_ok && req_ok && reuse_ok
+            let in_use = e.active.load(Ordering::Acquire) > 0;
+            in_use || (age_ok && req_ok && reuse_ok)
         });
 
         let max_conc = self.config.max_concurrency.max(1);
-        if let Some(entry) = guard.iter_mut().find(|e| e.active < max_conc) {
-            entry.requests += 1;
-            entry.active += 1;
-            return Ok(entry.sender.clone());
+        if let Some(entry) = guard
+            .iter_mut()
+            .find(|e| e.active.load(Ordering::Acquire) < max_conc)
+        {
+            let age_ok = max_age == 0 || entry.created.elapsed().as_secs() < max_age;
+            let req_ok = max_req == 0 || entry.requests < max_req;
+            let reuse_ok = max_reuse == 0 || entry.requests < max_reuse;
+            if age_ok && req_ok && reuse_ok {
+                entry.requests += 1;
+                return Ok(entry.sender.clone());
+            }
         }
 
         let max_conns = self.config.max_connections.max(1);
         drop(guard);
         let sender = dial().await?;
         let mut guard = self.entries.lock().await;
-        if guard.len() >= max_conns {
-            guard.remove(0);
+        if guard.len() >= max_conns
+            && let Some(evict_idx) = guard
+                .iter()
+                .position(|e| e.active.load(Ordering::Acquire) == 0)
+        {
+            guard.remove(evict_idx);
         }
         guard.push(XmuxEntry {
             sender: sender.clone(),
             created: Instant::now(),
             requests: 1,
-            active: 1,
+            active: Arc::new(AtomicUsize::new(0)),
         });
         Ok(sender)
     }
@@ -520,7 +611,11 @@ impl XhttpH2Stream {
             .send_response(resp, false)
             .map_err(|err| ZurvanError::Protocol(format!("xhttp send_response: {err}")))?;
 
-        tokio::spawn(async move { while let Some(Ok(_)) = server.accept().await {} });
+        tokio::spawn(async move {
+            while let Some(Ok((_extra_req, mut extra_respond))) = server.accept().await {
+                extra_respond.send_reset(h2::Reason::REFUSED_STREAM);
+            }
+        });
 
         Ok((
             path,
@@ -673,8 +768,40 @@ pub async fn h2_client_handshake<S: zurvan_common::ProxyStream>(
 pub struct XhttpPacketUpStream {
     recv: h2::RecvStream,
     buffered_in: Bytes,
-    upload_tx: Option<mpsc::Sender<Bytes>>,
+    upload_tx: Option<PollSender<Bytes>>,
     max_chunk: usize,
+    cancel: CancellationToken,
+}
+
+impl Drop for XhttpPacketUpStream {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+async fn send_h2_data_with_flow_control(
+    send: &mut h2::SendStream<Bytes>,
+    data: Bytes,
+    end_stream: bool,
+) -> std::result::Result<(), h2::Error> {
+    if data.is_empty() {
+        return send.send_data(Bytes::new(), end_stream);
+    }
+    let mut remaining = data;
+    while !remaining.is_empty() {
+        let want = remaining.len().min(16 * 1024);
+        send.reserve_capacity(want);
+        let cap = std::future::poll_fn(|cx| send.poll_capacity(cx)).await;
+        let Some(cap_res) = cap else {
+            return Err(h2::Reason::CANCEL.into());
+        };
+        let avail = cap_res?;
+        let take = avail.min(want);
+        let chunk = remaining.split_to(take);
+        let is_last = end_stream && remaining.is_empty();
+        send.send_data(chunk, is_last)?;
+    }
+    Ok(())
 }
 
 impl XhttpPacketUpStream {
@@ -719,10 +846,20 @@ impl XhttpPacketUpStream {
         }
 
         let (upload_tx, mut upload_rx) = mpsc::channel::<Bytes>(64);
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
         let up_host = upload_host.to_owned();
         tokio::spawn(async move {
             let mut seq: u64 = 0;
-            while let Some(chunk) = upload_rx.recv().await {
+            loop {
+                let chunk = tokio::select! {
+                    biased;
+                    () = task_cancel.cancelled() => break,
+                    maybe = upload_rx.recv() => {
+                        let Some(c) = maybe else { break; };
+                        c
+                    }
+                };
                 let Ok(mut ready_up) = upload_client.clone().ready().await else {
                     break;
                 };
@@ -740,17 +877,11 @@ impl XhttpPacketUpStream {
                 let Ok((resp_fut, mut send)) = ready_up.send_request(req, false) else {
                     break;
                 };
-                let mut offset = 0_usize;
-                while offset < chunk.len() {
-                    let end = (offset + 16 * 1024).min(chunk.len());
-                    let is_last = end == chunk.len();
-                    if send.send_data(chunk.slice(offset..end), is_last).is_err() {
-                        return;
-                    }
-                    offset = end;
-                }
-                if chunk.is_empty() {
-                    let _ = send.send_data(Bytes::new(), true);
+                if send_h2_data_with_flow_control(&mut send, chunk, true)
+                    .await
+                    .is_err()
+                {
+                    return;
                 }
                 tokio::spawn(async move {
                     let _ = resp_fut.await;
@@ -762,8 +893,9 @@ impl XhttpPacketUpStream {
         Ok(Self {
             recv: dl_resp.into_body(),
             buffered_in: Bytes::new(),
-            upload_tx: Some(upload_tx),
+            upload_tx: Some(PollSender::new(upload_tx)),
             max_chunk: max_each_post_bytes.clamp(1024, 1024 * 1024),
+            cancel,
         })
     }
 }
@@ -806,29 +938,36 @@ impl tokio::io::AsyncRead for XhttpPacketUpStream {
 
 impl tokio::io::AsyncWrite for XhttpPacketUpStream {
     fn poll_write(
-        self: std::pin::Pin<&mut Self>,
+        mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         if buf.is_empty() {
             return std::task::Poll::Ready(Ok(0));
         }
-        let Some(tx) = &self.upload_tx else {
+        let max_chunk = self.max_chunk;
+        let Some(tx) = &mut self.upload_tx else {
             return std::task::Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "xhttp packet-up closed",
             )));
         };
-        let n = buf.len().min(self.max_chunk);
-        match tx.try_send(Bytes::copy_from_slice(&buf[..n])) {
-            Ok(()) => std::task::Poll::Ready(Ok(n)),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                cx.waker().wake_by_ref();
-                std::task::Poll::Pending
+        match tx.poll_reserve(cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Err(_)) => std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "xhttp packet-up closed",
+            ))),
+            std::task::Poll::Ready(Ok(())) => {
+                let n = buf.len().min(max_chunk);
+                match tx.send_item(Bytes::copy_from_slice(&buf[..n])) {
+                    Ok(()) => std::task::Poll::Ready(Ok(n)),
+                    Err(_) => std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "xhttp packet-up closed",
+                    ))),
+                }
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => std::task::Poll::Ready(Err(
-                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "xhttp packet-up closed"),
-            )),
         }
     }
 
@@ -844,6 +983,7 @@ impl tokio::io::AsyncWrite for XhttpPacketUpStream {
         _cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         self.upload_tx = None;
+        self.cancel.cancel();
         std::task::Poll::Ready(Ok(()))
     }
 }
@@ -1014,6 +1154,17 @@ pub struct XhttpServerSessionStream {
     uplink_rx: mpsc::Receiver<Bytes>,
     buffered_in: Bytes,
     send: h2::SendStream<Bytes>,
+    cancel: CancellationToken,
+    registry: Option<(Arc<XhttpSessionRegistry>, String)>,
+}
+
+impl Drop for XhttpServerSessionStream {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some((reg, id)) = self.registry.take() {
+            reg.remove(&id);
+        }
+    }
 }
 
 impl tokio::io::AsyncRead for XhttpServerSessionStream {
@@ -1091,10 +1242,23 @@ impl tokio::io::AsyncWrite for XhttpServerSessionStream {
 
 impl zurvan_common::ProxyStream for XhttpServerSessionStream {}
 
-#[allow(clippy::too_many_lines)]
+fn shared_xhttp_registry() -> Arc<XhttpSessionRegistry> {
+    static REGISTRY: OnceLock<Arc<XhttpSessionRegistry>> = OnceLock::new();
+    Arc::clone(REGISTRY.get_or_init(|| XhttpSessionRegistry::new(XhttpConfig::default())))
+}
+
 pub async fn accept_xhttp_h2<S: zurvan_common::ProxyStream>(
     io: S,
     expected_path: &str,
+) -> Result<zurvan_common::BoxedStream> {
+    accept_xhttp_h2_with_registry(io, expected_path, shared_xhttp_registry()).await
+}
+
+#[allow(clippy::too_many_lines)]
+pub async fn accept_xhttp_h2_with_registry<S: zurvan_common::ProxyStream>(
+    io: S,
+    expected_path: &str,
+    registry: Arc<XhttpSessionRegistry>,
 ) -> Result<zurvan_common::BoxedStream> {
     let mut server = h2::server::handshake(io)
         .await
@@ -1134,7 +1298,11 @@ pub async fn accept_xhttp_h2<S: zurvan_common::ProxyStream>(
             let send = respond
                 .send_response(ok_resp()?, false)
                 .map_err(|err| ZurvanError::Protocol(format!("xhttp send_response: {err}")))?;
-            tokio::spawn(async move { while let Some(Ok(_)) = server.accept().await {} });
+            tokio::spawn(async move {
+                while let Some(Ok((_extra_req, mut extra_respond))) = server.accept().await {
+                    extra_respond.send_reset(h2::Reason::REFUSED_STREAM);
+                }
+            });
             return Ok(Box::new(XhttpH2Stream {
                 send,
                 recv: req.into_body(),
@@ -1143,57 +1311,88 @@ pub async fn accept_xhttp_h2<S: zurvan_common::ProxyStream>(
         }
     }
 
-    let send = respond
+    registry.reap_idle();
+    let cancel = CancellationToken::new();
+    let mut early_posts = Vec::new();
+    let mut first_req = Some((req, respond));
+
+    let (session_id, mut dl_respond) = loop {
+        let (cur_req, mut cur_respond) = match first_req.take() {
+            Some(pair) => pair,
+            None => {
+                let Some(next) = server.accept().await else {
+                    return Err(ZurvanError::Closed(
+                        "xhttp h2 connection closed before download stream",
+                    ));
+                };
+                next.map_err(|err| ZurvanError::Protocol(format!("xhttp h2 accept: {err}")))?
+            }
+        };
+        let cur_path = cur_req.uri().path().to_owned();
+        if !base.is_empty() && !cur_path.starts_with(&base) {
+            if let Ok(r) = http::Response::builder()
+                .status(http::StatusCode::NOT_FOUND)
+                .body(())
+            {
+                let _ = cur_respond.send_response(r, true);
+            }
+            continue;
+        }
+        let suffix = cur_path
+            .strip_prefix(&base)
+            .unwrap_or(&cur_path)
+            .trim_start_matches('/');
+        if cur_req.method() == http::Method::GET {
+            let sid = suffix.split('/').next().unwrap_or("default").to_owned();
+            break (sid, cur_respond);
+        } else if cur_req.method() == http::Method::POST {
+            early_posts.push((cur_req, cur_respond));
+        } else if let Ok(r) = http::Response::builder()
+            .status(http::StatusCode::METHOD_NOT_ALLOWED)
+            .body(())
+        {
+            let _ = cur_respond.send_response(r, true);
+        }
+    };
+    let (session, uplink_rx, _downlink_rx) =
+        registry.create_session(session_id.clone(), &cancel)?;
+    let send = dl_respond
         .send_response(ok_resp()?, false)
         .map_err(|err| ZurvanError::Protocol(format!("xhttp split send_response: {err}")))?;
-    let registry = XhttpSessionRegistry::new(XhttpConfig::default());
-    let cancel = CancellationToken::new();
-    let suffix = req_path
-        .strip_prefix(&base)
-        .unwrap_or(&req_path)
-        .trim_start_matches('/');
-    let session_id = suffix.split('/').next().unwrap_or("default").to_owned();
-    let (session, uplink_rx, _downlink_rx) = registry.create_session(session_id, &cancel)?;
 
+    for (early_req, early_resp) in early_posts {
+        spawn_xhttp_post_handler(early_req, early_resp, &base, &session, &registry);
+    }
+
+    let loop_cancel = cancel.clone();
+    let loop_registry = Arc::clone(&registry);
+    let loop_session = Arc::clone(&session);
     tokio::spawn(async move {
-        while let Some(Ok((up_req, mut up_respond))) = server.accept().await {
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = loop_cancel.cancelled() => {
+                    server.graceful_shutdown();
+                    while let Some(Ok((_req, mut resp))) = server.accept().await {
+                        resp.send_reset(h2::Reason::REFUSED_STREAM);
+                    }
+                    break;
+                }
+                res = server.accept() => res,
+            };
+            let Some(Ok((up_req, mut up_respond))) = next else {
+                break;
+            };
             if up_req.method() != http::Method::POST {
+                if let Ok(r) = http::Response::builder()
+                    .status(http::StatusCode::METHOD_NOT_ALLOWED)
+                    .body(())
+                {
+                    let _ = up_respond.send_response(r, true);
+                }
                 continue;
             }
-            let up_path = up_req.uri().path().to_owned();
-            let tail = up_path
-                .strip_prefix(&base)
-                .unwrap_or(&up_path)
-                .trim_start_matches('/');
-            let mut parts = tail.split('/');
-            let _sid = parts.next();
-            let seq_opt = parts.next().and_then(|s| s.parse::<u64>().ok());
-            if let Ok(r) = http::Response::builder().status(http::StatusCode::OK).body(()) {
-                let _ = up_respond.send_response(r, true);
-            }
-            let sess = Arc::clone(&session);
-            let mut body = up_req.into_body();
-            if let Some(seq) = seq_opt {
-                tokio::spawn(async move {
-                    let mut assembled = Vec::new();
-                    while let Some(Ok(chunk)) = body.data().await {
-                        let _ = body.flow_control().release_capacity(chunk.len());
-                        assembled.extend_from_slice(&chunk);
-                    }
-                    let _ = sess.push_sequenced(seq, Bytes::from(assembled)).await;
-                });
-            } else {
-                tokio::spawn(async move {
-                    let mut seq_local: u64 = 0;
-                    while let Some(Ok(chunk)) = body.data().await {
-                        let _ = body.flow_control().release_capacity(chunk.len());
-                        if sess.push_sequenced(seq_local, chunk).await.is_err() {
-                            break;
-                        }
-                        seq_local += 1;
-                    }
-                });
-            }
+            spawn_xhttp_post_handler(up_req, up_respond, &base, &loop_session, &loop_registry);
         }
     });
 
@@ -1201,5 +1400,102 @@ pub async fn accept_xhttp_h2<S: zurvan_common::ProxyStream>(
         uplink_rx,
         buffered_in: Bytes::new(),
         send,
+        cancel,
+        registry: Some((registry, session_id)),
     }))
+}
+
+fn spawn_xhttp_post_handler(
+    up_req: http::Request<h2::RecvStream>,
+    mut up_respond: h2::server::SendResponse<Bytes>,
+    base: &str,
+    loop_session: &Arc<XhttpSession>,
+    loop_registry: &Arc<XhttpSessionRegistry>,
+) {
+    let up_path = up_req.uri().path().to_owned();
+    let tail = up_path
+        .strip_prefix(base)
+        .unwrap_or(&up_path)
+        .trim_start_matches('/');
+    let mut parts = tail.split('/');
+    let req_sid = parts.next().unwrap_or("");
+    let seq_opt = parts.next().and_then(|s| s.parse::<u64>().ok());
+    let target_sess = if !req_sid.is_empty() && req_sid != loop_session.id {
+        match loop_registry.get(req_sid) {
+            Some(s) => s,
+            None => {
+                if let Ok(r) = http::Response::builder()
+                    .status(http::StatusCode::NOT_FOUND)
+                    .body(())
+                {
+                    let _ = up_respond.send_response(r, true);
+                }
+                return;
+            }
+        }
+    } else {
+        Arc::clone(loop_session)
+    };
+    let mut body = up_req.into_body();
+    if let Some(seq) = seq_opt {
+        tokio::spawn(async move {
+            let mut assembled = Vec::new();
+            let mut too_large = false;
+            while let Some(chunk_res) = body.data().await {
+                let Ok(chunk) = chunk_res else {
+                    if let Ok(r) = http::Response::builder()
+                        .status(http::StatusCode::BAD_REQUEST)
+                        .body(())
+                    {
+                        let _ = up_respond.send_response(r, true);
+                    }
+                    return;
+                };
+                let _ = body.flow_control().release_capacity(chunk.len());
+                if assembled.len().saturating_add(chunk.len()) > MAX_XHTTP_POST_BYTES {
+                    too_large = true;
+                    break;
+                }
+                assembled.extend_from_slice(&chunk);
+            }
+            if too_large {
+                if let Ok(r) = http::Response::builder()
+                    .status(http::StatusCode::PAYLOAD_TOO_LARGE)
+                    .body(())
+                {
+                    let _ = up_respond.send_response(r, true);
+                }
+                return;
+            }
+            let status = if target_sess
+                .push_sequenced(seq, Bytes::from(assembled))
+                .await
+                .is_ok()
+            {
+                http::StatusCode::OK
+            } else {
+                http::StatusCode::GONE
+            };
+            if let Ok(r) = http::Response::builder().status(status).body(()) {
+                let _ = up_respond.send_response(r, true);
+            }
+        });
+    } else {
+        if let Ok(r) = http::Response::builder()
+            .status(http::StatusCode::OK)
+            .body(())
+        {
+            let _ = up_respond.send_response(r, true);
+        }
+        tokio::spawn(async move {
+            let mut seq_local: u64 = 0;
+            while let Some(Ok(chunk)) = body.data().await {
+                let _ = body.flow_control().release_capacity(chunk.len());
+                if target_sess.push_sequenced(seq_local, chunk).await.is_err() {
+                    break;
+                }
+                seq_local += 1;
+            }
+        });
+    }
 }

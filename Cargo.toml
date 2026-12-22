@@ -144,6 +144,9 @@ opt-level = 3
 [profile.release.package.zurvan-crypto]
 opt-level = 3
 
+[profile.release.package.zurvan-net]
+opt-level = 3
+
 [profile.embedded]
 inherits = "release"
 opt-level = "z"

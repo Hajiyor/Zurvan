@@ -105,7 +105,7 @@ impl VlessOutbound {
 
         match &config.security {
             VlessSecurity::None => {}
-            VlessSecurity::Tls { alpn, .. } => {
+            VlessSecurity::Tls { alpn, insecure, .. } => {
                 let opts = match &config.transport {
                     VlessTransport::Ws { .. }
                     | VlessTransport::TcpHttp { .. }
@@ -139,7 +139,7 @@ impl VlessOutbound {
                         }
                     }
                 };
-                utls_client = Some(UtlsClient::new(opts));
+                utls_client = Some(UtlsClient::new(opts).with_insecure(*insecure));
             }
             VlessSecurity::Reality {
                 server_name,
@@ -203,7 +203,8 @@ impl VlessOutbound {
         Duration,
         Duration,
     )> {
-        let t0 = std::time::Instant::now();
+        let timing_on = tracing::enabled!(tracing::Level::DEBUG);
+        let t0 = timing_on.then(std::time::Instant::now);
         let tcp = crate::dial_tcp_or_detour(
             self.dialer.as_ref(),
             self.config.server.as_str(),
@@ -211,7 +212,7 @@ impl VlessOutbound {
             self.config.connect_timeout,
         )
         .await?;
-        let t_tcp = t0.elapsed();
+        let t_tcp = t0.map_or(Duration::ZERO, |t| t.elapsed());
         let base_io: BoxedStream = if let Some(frag_cfg) = zurvan_transport::default_tcp_fragment()
         {
             Box::new(zurvan_transport::FragmentedStream::new(tcp, frag_cfg))
@@ -245,7 +246,7 @@ impl VlessOutbound {
                 (stream, Some(bypass))
             }
         };
-        let t_tls = t0.elapsed();
+        let t_tls = t0.map_or(Duration::ZERO, |t| t.elapsed());
 
         let transport_stream: BoxedStream = match &self.config.transport {
             VlessTransport::Raw => secured,
@@ -253,6 +254,7 @@ impl VlessOutbound {
                 let ws_cfg = WsConfig {
                     host: host.clone().unwrap_or_else(|| self.config.server.clone()),
                     path: path.clone(),
+                    use_tls: !matches!(self.config.security, VlessSecurity::None),
                     ..WsConfig::default()
                 };
                 Box::new(WsStream::connect(secured, &ws_cfg, &[]).await?)
@@ -289,7 +291,7 @@ impl VlessOutbound {
         } else {
             transport_stream
         };
-        let t_enc = t0.elapsed();
+        let t_enc = t0.map_or(Duration::ZERO, |t| t.elapsed());
         Ok((transport_stream, tls_bypass, t_tcp, t_tls, t_enc))
     }
 
@@ -443,9 +445,7 @@ pub struct VlessClientStream<S> {
     inner: S,
     state: RespHeaderState,
     pending_req: Option<Vec<u8>>,
-    coalesce_buf: Vec<u8>,
-    coalesce_pos: usize,
-    coalesce_payload_len: usize,
+    pending_pos: usize,
 }
 
 impl<S> VlessClientStream<S> {
@@ -457,9 +457,7 @@ impl<S> VlessClientStream<S> {
                 read: 0,
             },
             pending_req: None,
-            coalesce_buf: Vec::new(),
-            coalesce_pos: 0,
-            coalesce_payload_len: 0,
+            pending_pos: 0,
         }
     }
 
@@ -471,10 +469,13 @@ impl<S> VlessClientStream<S> {
                 read: 0,
             },
             pending_req: Some(req_header),
-            coalesce_buf: Vec::new(),
-            coalesce_pos: 0,
-            coalesce_payload_len: 0,
+            pending_pos: 0,
         }
+    }
+
+    #[inline]
+    const fn is_passthrough(&self) -> bool {
+        matches!(self.state, RespHeaderState::Streaming) && self.pending_req.is_none()
     }
 }
 
@@ -551,19 +552,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessClientStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        if let Some(hdr) = this.pending_req.take() {
-            this.coalesce_buf.clear();
-            this.coalesce_buf.reserve(hdr.len() + buf.len());
-            this.coalesce_buf.extend_from_slice(&hdr);
-            this.coalesce_buf.extend_from_slice(buf);
-            this.coalesce_pos = 0;
-            this.coalesce_payload_len = buf.len();
-        }
-        if !this.coalesce_buf.is_empty() {
-            while this.coalesce_pos < this.coalesce_buf.len() {
-                match Pin::new(&mut this.inner)
-                    .poll_write(cx, &this.coalesce_buf[this.coalesce_pos..])
-                {
+        if let Some(hdr) = this.pending_req.as_ref() {
+            while this.pending_pos < hdr.len() {
+                let hdr_rem = &hdr[this.pending_pos..];
+                let bufs = [io::IoSlice::new(hdr_rem), io::IoSlice::new(buf)];
+                match Pin::new(&mut this.inner).poll_write_vectored(cx, &bufs) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Ready(Ok(0)) => {
@@ -572,41 +565,45 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessClientStream<S> {
                             "write zero flushing VLESS request header",
                         )));
                     }
-                    Poll::Ready(Ok(n)) => this.coalesce_pos += n,
+                    Poll::Ready(Ok(n)) => {
+                        if n >= hdr_rem.len() {
+                            let body_written = n - hdr_rem.len();
+                            this.pending_req = None;
+                            this.pending_pos = 0;
+                            if body_written > 0 || buf.is_empty() {
+                                return Poll::Ready(Ok(body_written));
+                            }
+                            return Pin::new(&mut this.inner).poll_write(cx, buf);
+                        }
+                        this.pending_pos += n;
+                    }
                 }
             }
-            this.coalesce_buf.clear();
-            this.coalesce_pos = 0;
-            let reported = this.coalesce_payload_len;
-            this.coalesce_payload_len = 0;
-            return Poll::Ready(Ok(reported));
+            this.pending_req = None;
+            this.pending_pos = 0;
         }
         Pin::new(&mut this.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        if let Some(hdr) = this.pending_req.take() {
-            this.coalesce_buf = hdr;
-            this.coalesce_pos = 0;
-            this.coalesce_payload_len = 0;
-        }
-        while this.coalesce_pos < this.coalesce_buf.len() {
-            match Pin::new(&mut this.inner).poll_write(cx, &this.coalesce_buf[this.coalesce_pos..])
-            {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "write zero flushing VLESS request header",
-                    )));
+        if let Some(hdr) = this.pending_req.as_ref() {
+            while this.pending_pos < hdr.len() {
+                match Pin::new(&mut this.inner).poll_write(cx, &hdr[this.pending_pos..]) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "write zero flushing VLESS request header",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => this.pending_pos += n,
                 }
-                Poll::Ready(Ok(n)) => this.coalesce_pos += n,
             }
+            this.pending_req = None;
+            this.pending_pos = 0;
         }
-        this.coalesce_buf.clear();
-        this.coalesce_pos = 0;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
@@ -620,4 +617,21 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessClientStream<S> {
     }
 }
 
-impl<S: ProxyStream> ProxyStream for VlessClientStream<S> {}
+impl<S: ProxyStream> ProxyStream for VlessClientStream<S> {
+    #[cfg(unix)]
+    fn splice_raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        if self.is_passthrough() {
+            self.inner.splice_raw_fd()
+        } else {
+            None
+        }
+    }
+
+    fn as_tcp_stream(&self) -> Option<&tokio::net::TcpStream> {
+        if self.is_passthrough() {
+            self.inner.as_tcp_stream()
+        } else {
+            None
+        }
+    }
+}

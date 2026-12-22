@@ -25,7 +25,7 @@ pub use happy_eyeballs::{
 };
 pub use offload::{
     AdaptiveIoBackend, IoUringCapabilities, KernelOffloadCaps, KtlsCapabilities, KtlsCipher,
-    KtlsDirection, LinuxSpliceFastPath, probe_io_uring_support, probe_ktls_support,
+    KtlsDirection, KtlsVersion, LinuxSpliceFastPath, probe_io_uring_support, probe_ktls_support,
 };
 pub use options::{KeepaliveOptions, TcpDialerOptions, TcpListenerOptions, UdpSocketOptions};
 pub use platform::{
@@ -331,9 +331,40 @@ mod tests {
         sender.send_to(b"tproxy-dgram", recv_addr).await.unwrap();
 
         let mut buf = [0_u8; 64];
-        let (n, src, orig_dst) = recv_tproxy_udp(&receiver, &mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"tproxy-dgram");
-        assert_eq!(src, send_addr);
-        assert_eq!(orig_dst, recv_addr);
+        if cfg!(target_os = "linux") {
+            let (n, src, orig_dst) = recv_tproxy_udp(&receiver, &mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"tproxy-dgram");
+            assert_eq!(src, send_addr);
+            assert_eq!(orig_dst, recv_addr);
+        } else {
+            assert!(recv_tproxy_udp(&receiver, &mut buf).await.is_err());
+        }
+    }
+
+    #[test]
+    fn adaptive_io_backend_reports_tokio_readiness_honestly() {
+        let backend = AdaptiveIoBackend::new(true);
+        assert!(backend.prefer_io_uring());
+        assert!(!backend.is_io_uring_active());
+        assert_eq!(backend.kind(), IoBackendKind::TokioReadiness);
+    }
+
+    #[test]
+    fn nftables_ruleset_includes_ipv6_tproxy_and_rejects_injection() {
+        let cfg = TproxyConfig {
+            bypass_cidrs: vec![
+                "10.0.0.0/8".to_owned(),
+                "2001:db8::/32".to_owned(),
+                "127.0.0.0/8 }; flush ruleset; #".to_owned(),
+            ],
+            ..TproxyConfig::default()
+        };
+        let nft = generate_nftables_ruleset(&cfg);
+        assert!(nft.contains("10.0.0.0/8"));
+        assert!(nft.contains("2001:db8::/32"));
+        assert!(!nft.contains("flush ruleset"));
+        assert!(nft.contains("tproxy ip6 to :12345"));
+        assert!(nft.contains("ip6 daddr @bypass_v6 return"));
+        assert!(!nft.contains("admin-prohibited"));
     }
 }

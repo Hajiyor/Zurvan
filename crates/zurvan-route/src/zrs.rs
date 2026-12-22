@@ -1,7 +1,9 @@
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ipnet::IpNet;
 use memmap2::Mmap;
@@ -25,6 +27,12 @@ pub struct RuleSetData {
     pub suffix_domains: Vec<String>,
 
     pub keywords: Vec<String>,
+
+    pub domain_regexes: Vec<String>,
+
+    pub ports: Vec<u16>,
+
+    pub process_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +52,9 @@ pub struct RuleSetCompiler {
     exact_domains: Vec<String>,
     suffix_domains: Vec<String>,
     keywords: Vec<String>,
+    domain_regexes: Vec<String>,
+    ports: Vec<u16>,
+    process_names: Vec<String>,
 }
 
 impl RuleSetCompiler {
@@ -89,6 +100,26 @@ impl RuleSetCompiler {
         }
     }
 
+    pub fn add_domain_regex(&mut self, pattern: &str) {
+        let clean = pattern.trim();
+        if !clean.is_empty() {
+            self.domain_regexes.push(clean.to_owned());
+        }
+    }
+
+    pub fn add_port(&mut self, port: u16) {
+        if port > 0 {
+            self.ports.push(port);
+        }
+    }
+
+    pub fn add_process_name(&mut self, name: &str) {
+        let clean = name.trim();
+        if !clean.is_empty() {
+            self.process_names.push(clean.to_owned());
+        }
+    }
+
     pub fn parse_text_list(&mut self, content: &str) {
         for raw_line in content.lines() {
             let line = raw_line.split('#').next().unwrap_or("").trim();
@@ -101,26 +132,34 @@ impl RuleSetCompiler {
                 match kind.trim().to_ascii_uppercase().as_str() {
                     "DOMAIN" => {
                         self.add_exact_domain(value);
-                        continue;
                     }
                     "DOMAIN-SUFFIX" => {
                         self.add_suffix_domain(value);
-                        continue;
                     }
                     "DOMAIN-KEYWORD" => {
                         self.add_keyword(value);
-                        continue;
                     }
-                    "IP-CIDR" | "IP-CIDR6" => {
+                    "DOMAIN-REGEX" => {
+                        self.add_domain_regex(value);
+                    }
+                    "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" => {
                         if let Ok(net) = value.parse::<IpNet>() {
                             self.add_cidr(net);
                         } else if let Ok(ip) = value.parse::<IpAddr>() {
                             self.add_cidr(IpNet::from(ip));
                         }
-                        continue;
+                    }
+                    "DST-PORT" => {
+                        if let Ok(port) = value.parse::<u16>() {
+                            self.add_port(port);
+                        }
+                    }
+                    "PROCESS-NAME" => {
+                        self.add_process_name(value);
                     }
                     _ => {}
                 }
+                continue;
             }
             if let Ok(net) = line.parse::<IpNet>() {
                 self.add_cidr(net);
@@ -139,6 +178,11 @@ impl RuleSetCompiler {
                 .or_else(|| line.strip_prefix("domain-keyword:"))
             {
                 self.add_keyword(rest);
+            } else if let Some(rest) = line
+                .strip_prefix("regexp:")
+                .or_else(|| line.strip_prefix("domain-regex:"))
+            {
+                self.add_domain_regex(rest);
             } else if let Some(rest) = line.strip_prefix('.') {
                 self.add_suffix_domain(rest);
             } else {
@@ -162,7 +206,27 @@ impl RuleSetCompiler {
             #[serde(default)]
             domain_keyword: Vec<String>,
             #[serde(default)]
+            domain_regex: Vec<String>,
+            #[serde(default)]
             ip_cidr: Vec<IpNet>,
+            #[serde(default)]
+            source_ip_cidr: Vec<IpNet>,
+            #[serde(default)]
+            port: Vec<u16>,
+            #[serde(default)]
+            port_range: Vec<String>,
+            #[serde(default)]
+            source_port: Vec<u16>,
+            #[serde(default)]
+            source_port_range: Vec<String>,
+            #[serde(default)]
+            network: Vec<String>,
+            #[serde(default)]
+            process_name: Vec<String>,
+            #[serde(default)]
+            wifi_ssid: Vec<String>,
+            #[serde(default)]
+            wifi_bssid: Vec<String>,
         }
 
         let parsed: SingBoxRuleSet = serde_json::from_str(content).map_err(|err| {
@@ -178,8 +242,26 @@ impl RuleSetCompiler {
             for k in rule.domain_keyword {
                 self.add_keyword(&k);
             }
+            for re in rule.domain_regex {
+                self.add_domain_regex(&re);
+            }
             for cidr in rule.ip_cidr {
                 self.add_cidr(cidr);
+            }
+            for _src in rule.source_ip_cidr {}
+            for p in rule.port {
+                self.add_port(p);
+            }
+            let _ = (
+                rule.port_range,
+                rule.source_port,
+                rule.source_port_range,
+                rule.network,
+                rule.wifi_ssid,
+                rule.wifi_bssid,
+            );
+            for pn in rule.process_name {
+                self.add_process_name(&pn);
             }
         }
         Ok(())
@@ -320,71 +402,25 @@ impl RuleSetCompiler {
     }
 
     pub fn parse_singbox_srs(&mut self, bytes: &[u8]) -> Result<usize> {
-        if bytes.len() < 4 || &bytes[..3] != b"SRS" {
-            return Err(ZurvanError::Protocol(
-                "invalid sing-box .srs magic (expected 'SRS')".to_owned(),
-            ));
-        }
-        let version = bytes[3];
-        if !(1..=3).contains(&version) {
-            return Err(ZurvanError::Protocol(format!(
-                "unsupported sing-box .srs version: {version}"
-            )));
-        }
-
-        let mut pos = 4_usize;
+        let decoded = crate::srs::decode_srs(bytes)?;
         let mut count = 0_usize;
-        while pos < bytes.len() {
-            let tag = bytes[pos];
-            pos += 1;
-            match tag {
-                0x01..=0x03 => {
-                    if pos + 2 > bytes.len() {
-                        break;
-                    }
-                    let len = usize::from(u16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
-                    pos += 2;
-                    if pos + len > bytes.len() {
-                        break;
-                    }
-                    let text = String::from_utf8_lossy(&bytes[pos..pos + len]).into_owned();
-                    pos += len;
-                    match tag {
-                        0x01 => self.add_exact_domain(&text),
-                        0x02 => self.add_suffix_domain(&text),
-                        _ => self.add_keyword(&text),
-                    }
-                    count += 1;
-                }
-                0x04 => {
-                    if pos + 5 > bytes.len() {
-                        break;
-                    }
-                    let ip =
-                        Ipv4Addr::new(bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]);
-                    let prefix = bytes[pos + 4];
-                    pos += 5;
-                    if let Ok(net) = ipnet::Ipv4Net::new(ip, prefix) {
-                        self.add_cidr(IpNet::V4(net));
-                        count += 1;
-                    }
-                }
-                0x05 => {
-                    if pos + 17 > bytes.len() {
-                        break;
-                    }
-                    let mut octets = [0_u8; 16];
-                    octets.copy_from_slice(&bytes[pos..pos + 16]);
-                    let prefix = bytes[pos + 16];
-                    pos += 17;
-                    if let Ok(net) = ipnet::Ipv6Net::new(Ipv6Addr::from(octets), prefix) {
-                        self.add_cidr(IpNet::V6(net));
-                        count += 1;
-                    }
-                }
-                _ => break,
-            }
-        }
+        count += decoded.data.v4_ranges.len();
+        count += decoded.data.v6_ranges.len();
+        count += decoded.data.exact_domains.len();
+        count += decoded.data.suffix_domains.len();
+        count += decoded.data.keywords.len();
+        count += decoded.domain_regexes.len();
+        count += decoded.ports.len();
+        count += decoded.process_names.len();
+
+        self.v4_raw.extend(decoded.data.v4_ranges);
+        self.v6_raw.extend(decoded.data.v6_ranges);
+        self.exact_domains.extend(decoded.data.exact_domains);
+        self.suffix_domains.extend(decoded.data.suffix_domains);
+        self.keywords.extend(decoded.data.keywords);
+        self.domain_regexes.extend(decoded.domain_regexes);
+        self.ports.extend(decoded.ports);
+        self.process_names.extend(decoded.process_names);
         Ok(count)
     }
 
@@ -395,6 +431,12 @@ impl RuleSetCompiler {
         self.suffix_domains.dedup();
         self.keywords.sort_unstable();
         self.keywords.dedup();
+        self.domain_regexes.sort_unstable();
+        self.domain_regexes.dedup();
+        self.ports.sort_unstable();
+        self.ports.dedup();
+        self.process_names.sort_unstable();
+        self.process_names.dedup();
 
         RuleSetData {
             v4_ranges: merge_u32_ranges(self.v4_raw),
@@ -402,6 +444,9 @@ impl RuleSetCompiler {
             exact_domains: self.exact_domains,
             suffix_domains: self.suffix_domains,
             keywords: self.keywords,
+            domain_regexes: self.domain_regexes,
+            ports: self.ports,
+            process_names: self.process_names,
         }
     }
 }
@@ -437,21 +482,64 @@ pub fn compile_to_zrs_file(
     })
 }
 
+enum RuleSetBacking {
+    Mmap(Mmap),
+    Owned(rkyv::util::AlignedVec),
+}
+
+impl RuleSetBacking {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Mmap(m) => m.as_ref(),
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
 pub struct MmapRuleSet {
-    mmap: Mmap,
+    backing: RuleSetBacking,
 }
 
 impl std::fmt::Debug for MmapRuleSet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let archived = self.archived();
         f.debug_struct("MmapRuleSet")
-            .field("bytes", &self.mmap.len())
+            .field("bytes", &self.backing.len())
             .field("v4_ranges", &archived.v4_ranges.len())
             .field("v6_ranges", &archived.v6_ranges.len())
             .field("exact_domains", &archived.exact_domains.len())
             .field("suffix_domains", &archived.suffix_domains.len())
             .finish()
     }
+}
+
+fn try_write_zrs_cache_atomic(data: &RuleSetData, cache_path: &Path) -> Option<Mmap> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let parent = cache_path.parent().unwrap_or_else(|| Path::new("."));
+    let fname = cache_path.file_name()?.to_string_lossy();
+    let tmp_path = parent.join(format!(".{fname}.{pid}.{seq}.tmp"));
+    let bytes = encode_zrs(data).ok()?;
+    let mut tmp = File::create(&tmp_path).ok()?;
+    if tmp.write_all(&bytes).is_err() || tmp.sync_all().is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return None;
+    }
+    drop(tmp);
+    if std::fs::rename(&tmp_path, cache_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return None;
+    }
+    let cache_file = File::open(cache_path).ok()?;
+    #[allow(unsafe_code)]
+    let cache_mmap = unsafe { Mmap::map(&cache_file).ok()? };
+    rkyv::access::<ArchivedRuleSetData, RancorError>(&cache_mmap[HEADER_LEN..]).ok()?;
+    Some(cache_mmap)
 }
 
 impl MmapRuleSet {
@@ -465,13 +553,19 @@ impl MmapRuleSet {
         if crate::srs::is_srs_bytes(&mmap) {
             let decoded = crate::srs::decode_srs(&mmap)?;
             let cache_path = path_ref.with_extension("zrs");
-            compile_to_zrs_file(&decoded.data, &cache_path)?;
-            let cache_file = File::open(&cache_path)?;
-            #[allow(unsafe_code)]
-            let cache_mmap = unsafe { Mmap::map(&cache_file)? };
-            let _ = rkyv::access::<ArchivedRuleSetData, RancorError>(&cache_mmap[HEADER_LEN..])
+            if let Some(cache_mmap) = try_write_zrs_cache_atomic(&decoded.data, &cache_path) {
+                return Ok(Self {
+                    backing: RuleSetBacking::Mmap(cache_mmap),
+                });
+            }
+            let zrs_bytes = encode_zrs(&decoded.data)?;
+            let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(zrs_bytes.len());
+            aligned.extend_from_slice(&zrs_bytes);
+            let _ = rkyv::access::<ArchivedRuleSetData, RancorError>(&aligned[HEADER_LEN..])
                 .map_err(|err| ZurvanError::Protocol(format!(".zrs bytecheck failed: {err}")))?;
-            return Ok(Self { mmap: cache_mmap });
+            return Ok(Self {
+                backing: RuleSetBacking::Owned(aligned),
+            });
         }
 
         if mmap.len() < HEADER_LEN {
@@ -494,14 +588,16 @@ impl MmapRuleSet {
         let _ = rkyv::access::<ArchivedRuleSetData, RancorError>(&mmap[HEADER_LEN..])
             .map_err(|err| ZurvanError::Protocol(format!(".zrs bytecheck failed: {err}")))?;
 
-        Ok(Self { mmap })
+        Ok(Self {
+            backing: RuleSetBacking::Mmap(mmap),
+        })
     }
 
     #[inline]
     fn archived(&self) -> &ArchivedRuleSetData {
         #[allow(unsafe_code)]
         unsafe {
-            rkyv::access_unchecked::<ArchivedRuleSetData>(&self.mmap[HEADER_LEN..])
+            rkyv::access_unchecked::<ArchivedRuleSetData>(&self.backing.as_slice()[HEADER_LEN..])
         }
     }
 
@@ -519,26 +615,27 @@ impl MmapRuleSet {
         let clean = domain.trim_end_matches('.');
 
         let mut stack_buf = [0_u8; 256];
-        let normalized: &str = if clean.len() <= stack_buf.len() {
+        let normalized: Cow<'_, str> = if clean.len() <= stack_buf.len() {
             for (dst, &src) in stack_buf.iter_mut().zip(clean.as_bytes()) {
                 *dst = src.to_ascii_lowercase();
             }
-            std::str::from_utf8(&stack_buf[..clean.len()]).unwrap_or(clean)
+            Cow::Borrowed(std::str::from_utf8(&stack_buf[..clean.len()]).unwrap_or(clean))
         } else {
-            clean
+            Cow::Owned(clean.to_ascii_lowercase())
         };
+        let norm = normalized.as_ref();
 
         if !data.exact_domains.is_empty()
             && data
                 .exact_domains
-                .binary_search_by(|entry| entry.as_str().cmp(normalized))
+                .binary_search_by(|entry| entry.as_str().cmp(norm))
                 .is_ok()
         {
             return true;
         }
 
         if !data.suffix_domains.is_empty() {
-            let mut candidate = normalized;
+            let mut candidate = norm;
             loop {
                 if data
                     .suffix_domains
@@ -555,7 +652,7 @@ impl MmapRuleSet {
         }
 
         for kw in data.keywords.iter() {
-            if normalized.contains(kw.as_str()) {
+            if norm.contains(kw.as_str()) {
                 return true;
             }
         }
@@ -779,12 +876,10 @@ mod dat_srs_tests {
         geoip_entry.extend_from_slice(&pb_len_field(2, &cidr_msg));
         let geoip_dat = pb_len_field(1, &geoip_entry);
 
-        let mut srs = b"SRS\x01".to_vec();
-        srs.push(0x02);
-        srs.extend_from_slice(&(11_u16).to_be_bytes());
-        srs.extend_from_slice(b"example.org");
-        srs.push(0x04);
-        srs.extend_from_slice(&[10, 0, 0, 0, 8]);
+        let mut srs_compiler = RuleSetCompiler::new();
+        srs_compiler.add_suffix_domain("example.org");
+        srs_compiler.add_cidr("10.0.0.0/8".parse().unwrap());
+        let srs = crate::srs::encode_srs(&srs_compiler.finish(), crate::srs::SRS_VERSION_1).unwrap();
 
         let mut c = RuleSetCompiler::new();
         assert_eq!(

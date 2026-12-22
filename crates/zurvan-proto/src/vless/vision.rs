@@ -71,7 +71,7 @@ pub fn validate_vision_transport(
     transport_name: &str,
     tls_or_reality: bool,
 ) -> Result<()> {
-    if flow != FLOW_XTLS_RPRX_VISION {
+    if !matches!(flow, FLOW_XTLS_RPRX_VISION | "xtls-rprx-vision-udp443") {
         return Ok(());
     }
     if !matches!(transport_name, "tcp" | "raw" | "") {

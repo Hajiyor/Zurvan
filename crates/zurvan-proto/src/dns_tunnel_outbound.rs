@@ -240,7 +240,11 @@ impl Outbound for DnsTunnelOutbound {
                 let mut icfg = IodineConfig::new(self.cfg.domain.clone(), password);
                 icfg.record_type = self.cfg.record_type;
                 let stream = IodineStream::connect(icfg, Arc::clone(&self.resolvers), &self.cancel);
-                return Ok(Box::new(stream) as BoxedStream);
+                let mut s: BoxedStream = Box::new(stream);
+                if let Some(tok) = &self.cfg.auth_token {
+                    write_dns_tunnel_auth_preamble(&mut s, tok).await?;
+                }
+                return Ok(s);
             }
             if self.cfg.kind == DnsTunnelKind::Masterdns {
                 let mkey = self
@@ -423,9 +427,12 @@ impl Inbound for DnsTunnelInbound {
                                         Err(_) => return,
                                     }
                                 }
-                                let _ = sess_handler
+                                if let Err(err) = sess_handler
                                     .handle_tcp(sess_meta, sess_stream, sess_cancel)
-                                    .await;
+                                    .await
+                                {
+                                    tracing::debug!(error = %err, "DNS tunnel session ended");
+                                }
                             });
                         }
                     });
@@ -471,9 +478,12 @@ impl Inbound for DnsTunnelInbound {
                                         Err(_) => return,
                                     }
                                 }
-                                let _ = sess_handler
+                                if let Err(err) = sess_handler
                                     .handle_tcp(sess_meta, sess_stream, sess_cancel)
-                                    .await;
+                                    .await
+                                {
+                                    tracing::debug!(error = %err, "DNS tunnel session ended");
+                                }
                             });
                         }
                     });
@@ -507,15 +517,19 @@ impl Inbound for DnsTunnelInbound {
                                         Err(_) => return,
                                     }
                                 }
-                                let _ = sess_handler
+                                if let Err(err) = sess_handler
                                     .handle_tcp(sess_meta, sess_stream, sess_cancel)
-                                    .await;
+                                    .await
+                                {
+                                    tracing::debug!(error = %err, "DNS tunnel session ended");
+                                }
                             });
                         }
                     });
                     srv.serve_udp(self.cfg.bind_addr).await
                 }
                 DnsTunnelKind::Iodine => {
+                    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
                     let sock = tokio::net::UdpSocket::bind(self.cfg.bind_addr)
                         .await
                         .map_err(ZurvanError::Io)?;
@@ -534,30 +548,69 @@ impl Inbound for DnsTunnelInbound {
                                         zurvan_transport::dns_tunnel::IodineEncoding::Base32,
                                     )
                                 {
-                                    let reply_payload = reassembler.push(frag).unwrap_or_default();
-                                    let allowed = if self.users.is_empty() {
-                                        true
-                                    } else if reply_payload.len() >= 6
-                                        && reply_payload[..4] == DNS_TUNNEL_AUTH_MAGIC
-                                    {
-                                        let tlen = usize::from(u16::from_be_bytes([
-                                            reply_payload[4],
-                                            reply_payload[5],
-                                        ]));
-                                        reply_payload.len() >= 6 + tlen
-                                            && std::str::from_utf8(&reply_payload[6..6 + tlen])
-                                                .is_ok_and(|t| self.users.contains_key(t))
-                                    } else {
-                                        false
-                                    };
-                                    if allowed
-                                        && let Ok(resp) = zurvan_transport::dns_tunnel::build_dns_response(
+                                    let Some(assembled) = reassembler.push(frag) else {
+                                        if let Ok(ack) = zurvan_transport::dns_tunnel::build_dns_response(
                                             &parsed,
                                             self.cfg.record_type,
                                             &self.cfg.domain,
-                                            &reply_payload,
-                                        )
+                                            &[],
+                                        ) {
+                                            let _ = sock.send_to(&ack, peer).await;
+                                        }
+                                        continue;
+                                    };
+                                    let (user_id, payload) = if self.users.is_empty() {
+                                        (None, assembled)
+                                    } else if assembled.len() >= 6
+                                        && assembled[..4] == DNS_TUNNEL_AUTH_MAGIC
                                     {
+                                        let tlen = usize::from(u16::from_be_bytes([
+                                            assembled[4],
+                                            assembled[5],
+                                        ]));
+                                        if assembled.len() >= 6 + tlen
+                                            && let Ok(tok) = std::str::from_utf8(&assembled[6..6 + tlen])
+                                            && let Some(uid) = self.users.get(tok).map(|e| e.value().clone())
+                                        {
+                                            (Some(uid), assembled[6 + tlen..].to_vec())
+                                        } else {
+                                            continue;
+                                        }
+                                    } else {
+                                        continue;
+                                    };
+                                    let (mut bridge_io, handler_io) = tokio::io::duplex(64 * 1024);
+                                    let mut meta = self.make_meta();
+                                    meta.source = peer;
+                                    if let Some(uid) = user_id {
+                                        meta.user_id = Some(uid.into());
+                                    }
+                                    let h = Arc::clone(&self.handler);
+                                    let sc = cancel.child_token();
+                                    let h_task = tokio::spawn(async move {
+                                        if let Err(err) = h.handle_tcp(meta, Box::new(handler_io), sc).await {
+                                            tracing::debug!(error = %err, "Iodine DNS tunnel session ended");
+                                        }
+                                    });
+                                    let reply_payload = if bridge_io.write_all(&payload).await.is_ok() {
+                                        let _ = bridge_io.shutdown().await;
+                                        let mut resp_data = Vec::new();
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_secs(2),
+                                            bridge_io.read_to_end(&mut resp_data),
+                                        )
+                                        .await;
+                                        resp_data
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    drop(h_task);
+                                    if let Ok(resp) = zurvan_transport::dns_tunnel::build_dns_response(
+                                        &parsed,
+                                        self.cfg.record_type,
+                                        &self.cfg.domain,
+                                        &reply_payload,
+                                    ) {
                                         let _ = sock.send_to(&resp, peer).await;
                                     }
                                 }

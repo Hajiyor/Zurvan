@@ -16,7 +16,24 @@ pub fn parse_sntp_transmit_unix_secs(resp: &[u8]) -> Result<u64> {
     if resp.len() < 48 {
         return Err(ZurvanError::Protocol("SNTP response too short".into()));
     }
+    let mode = resp[0] & 0x07;
+    if mode != 4 {
+        return Err(ZurvanError::Protocol(format!(
+            "SNTP unexpected mode: {mode}"
+        )));
+    }
+    let stratum = resp[1];
+    if !(1..=15).contains(&stratum) {
+        return Err(ZurvanError::Protocol(format!(
+            "SNTP invalid stratum: {stratum}"
+        )));
+    }
     let ntp_secs = u64::from(u32::from_be_bytes([resp[40], resp[41], resp[42], resp[43]]));
+    if ntp_secs == 0 {
+        return Err(ZurvanError::Protocol(
+            "SNTP transmit timestamp is zero".into(),
+        ));
+    }
     ntp_secs
         .checked_sub(NTP_UNIX_EPOCH_DELTA)
         .ok_or_else(|| ZurvanError::Protocol("SNTP timestamp before UNIX epoch".into()))
@@ -48,7 +65,12 @@ impl NtpService {
             .await?
             .next()
             .ok_or_else(|| ZurvanError::Other(format!("NTP host resolve failed: {addr_str}")))?;
-        let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+        let bind_addr = if remote.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let sock = tokio::net::UdpSocket::bind(bind_addr).await?;
         let req = build_sntp_request();
         sock.send_to(&req, remote).await?;
         let mut resp = [0_u8; 64];

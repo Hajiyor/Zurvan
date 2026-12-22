@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use dashmap::DashSet;
 use hickory_proto::rr::RecordType;
 use ipnet::IpNet;
 use zurvan_common::{BoxFuture, Result, ZurvanError};
@@ -53,6 +54,7 @@ pub struct DnsEngine {
     hosts: HostsTable,
     cache: Arc<DnsCache>,
     fakeip: Option<Arc<FakeIpPool>>,
+    in_flight_refreshes: Arc<DashSet<DnsCacheKey>>,
 }
 
 impl std::fmt::Debug for DnsEngine {
@@ -168,6 +170,14 @@ impl DnsEngineBuilder {
                 "DnsEngine final server '{final_server}' is not registered"
             )));
         }
+        for (idx, rule) in self.rules.iter().enumerate() {
+            if !self.upstreams.contains_key(&rule.server_tag) {
+                return Err(ZurvanError::Other(format!(
+                    "DnsEngine rule[{idx}] server '{}' is not registered",
+                    rule.server_tag
+                )));
+            }
+        }
         Ok(Arc::new(DnsEngine {
             upstreams: self.upstreams,
             rules: self.rules,
@@ -177,6 +187,7 @@ impl DnsEngineBuilder {
             hosts: self.hosts,
             cache: Arc::new(DnsCache::new(self.cache_config)),
             fakeip: self.fakeip,
+            in_flight_refreshes: Arc::new(DashSet::new()),
         }))
     }
 }
@@ -218,15 +229,36 @@ impl DnsEngine {
                     return Self::finish_cached(entry.ips, entry.negative, &normalized);
                 }
                 CacheLookup::Stale(entry) => {
-                    let bg_self = Arc::clone(self);
-                    let bg_domain = normalized.clone();
-                    let bg_upstream = Arc::clone(upstream);
-                    let bg_key = cache_key.clone();
-                    tokio::spawn(async move {
-                        let _ = bg_self
-                            .query_and_store(&bg_domain, &bg_upstream, bg_key, false)
-                            .await;
-                    });
+                    if self.in_flight_refreshes.insert(cache_key.clone()) {
+                        let bg_self = Arc::clone(self);
+                        let bg_domain = normalized.clone();
+                        let bg_upstream = Arc::clone(upstream);
+                        let bg_key = cache_key.clone();
+                        let bg_disable_cache = disable_cache;
+                        tokio::spawn(async move {
+                            struct InFlightGuard {
+                                set: Arc<DashSet<DnsCacheKey>>,
+                                key: DnsCacheKey,
+                            }
+                            impl Drop for InFlightGuard {
+                                fn drop(&mut self) {
+                                    self.set.remove(&self.key);
+                                }
+                            }
+                            let _guard = InFlightGuard {
+                                set: Arc::clone(&bg_self.in_flight_refreshes),
+                                key: bg_key.clone(),
+                            };
+                            let _ = bg_self
+                                .query_and_store(
+                                    &bg_domain,
+                                    &bg_upstream,
+                                    bg_key,
+                                    bg_disable_cache,
+                                )
+                                .await;
+                        });
+                    }
                     return Self::finish_cached(entry.ips, entry.negative, &normalized);
                 }
                 CacheLookup::Miss => {}
@@ -342,6 +374,7 @@ impl DnsEngine {
         Ok(ordered)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub async fn answer_raw_packet(self: &Arc<Self>, raw_query: &[u8]) -> Result<Vec<u8>> {
         use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
         use hickory_proto::rr::rdata::{A, AAAA};
@@ -361,14 +394,57 @@ impl DnsEngine {
         let mut domain_exists = false;
         for q in query.queries() {
             resp.add_query(q.clone());
+            let qtype = q.query_type();
+            if !matches!(qtype, RecordType::A | RecordType::AAAA | RecordType::ANY) {
+                continue;
+            }
             let domain = q.name().to_utf8();
-            if let Ok(ips) = self.resolve_domain(&domain).await {
-                if !ips.is_empty() {
-                    domain_exists = true;
+            let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+
+            if let Some(pool) = &self.fakeip {
+                match qtype {
+                    RecordType::A => {
+                        let ip = pool.assign_v4(&normalized);
+                        resp.add_answer(Record::from_rdata(q.name().clone(), 1, RData::A(A(ip))));
+                        any_answer = true;
+                        domain_exists = true;
+                        continue;
+                    }
+                    RecordType::AAAA => {
+                        if let Some(ip) = pool.assign_v6(&normalized) {
+                            resp.add_answer(Record::from_rdata(
+                                q.name().clone(),
+                                1,
+                                RData::AAAA(AAAA(ip)),
+                            ));
+                            any_answer = true;
+                        }
+                        domain_exists = true;
+                        continue;
+                    }
+                    RecordType::ANY => {
+                        let ip4 = pool.assign_v4(&normalized);
+                        resp.add_answer(Record::from_rdata(q.name().clone(), 1, RData::A(A(ip4))));
+                        if let Some(ip6) = pool.assign_v6(&normalized) {
+                            resp.add_answer(Record::from_rdata(
+                                q.name().clone(),
+                                1,
+                                RData::AAAA(AAAA(ip6)),
+                            ));
+                        }
+                        any_answer = true;
+                        domain_exists = true;
+                        continue;
+                    }
+                    _ => {}
                 }
-                for ip in ips {
-                    match (q.query_type(), ip) {
-                        (RecordType::A, IpAddr::V4(v4)) => {
+            }
+
+            if let Some(static_ips) = self.hosts.lookup(&normalized) {
+                domain_exists = true;
+                for &ip in static_ips {
+                    match (qtype, ip) {
+                        (RecordType::A | RecordType::ANY, IpAddr::V4(v4)) => {
                             resp.add_answer(Record::from_rdata(
                                 q.name().clone(),
                                 60,
@@ -376,7 +452,7 @@ impl DnsEngine {
                             ));
                             any_answer = true;
                         }
-                        (RecordType::AAAA, IpAddr::V6(v6)) => {
+                        (RecordType::AAAA | RecordType::ANY, IpAddr::V6(v6)) => {
                             resp.add_answer(Record::from_rdata(
                                 q.name().clone(),
                                 60,
@@ -385,6 +461,50 @@ impl DnsEngine {
                             any_answer = true;
                         }
                         _ => {}
+                    }
+                }
+                continue;
+            }
+
+            let rtypes: &[RecordType] = match qtype {
+                RecordType::A => &[RecordType::A],
+                RecordType::AAAA => &[RecordType::AAAA],
+                _ => &[RecordType::A, RecordType::AAAA],
+            };
+            let (server_tag, _) = self.select_server(&normalized);
+            let Some(upstream) = self.upstreams.get(server_tag) else {
+                continue;
+            };
+            for &rtype in rtypes {
+                let Ok(sub_query) = build_query(&normalized, rtype, self.ecs) else {
+                    continue;
+                };
+                if let Ok(sub_resp) = upstream.exchange(&sub_query).await {
+                    let (ips, ttl, nxdomain) = extract_ips_and_ttl(&sub_resp);
+                    if !nxdomain {
+                        domain_exists = true;
+                    }
+                    let ttl_secs = u32::try_from(ttl.as_secs()).unwrap_or(60).max(1);
+                    for ip in ips {
+                        match (qtype, ip) {
+                            (RecordType::A | RecordType::ANY, IpAddr::V4(v4)) => {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name().clone(),
+                                    ttl_secs,
+                                    RData::A(A(v4)),
+                                ));
+                                any_answer = true;
+                            }
+                            (RecordType::AAAA | RecordType::ANY, IpAddr::V6(v6)) => {
+                                resp.add_answer(Record::from_rdata(
+                                    q.name().clone(),
+                                    ttl_secs,
+                                    RData::AAAA(AAAA(v6)),
+                                ));
+                                any_answer = true;
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }

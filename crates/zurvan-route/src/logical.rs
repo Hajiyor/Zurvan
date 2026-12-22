@@ -44,9 +44,16 @@ impl RoutePredicate {
     pub fn matches(&self, ctx: &ExtendedRouteContext) -> bool {
         match self {
             Self::DomainSuffix(suffix) => ctx.domain.as_deref().is_some_and(|d| {
-                let dl = d.to_ascii_lowercase();
-                let sl = suffix.to_ascii_lowercase();
-                dl == sl || dl.ends_with(&format!(".{sl}"))
+                let dl = d.trim_end_matches('.').to_ascii_lowercase();
+                let sl = suffix
+                    .trim_start_matches('.')
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                !sl.is_empty()
+                    && (dl == sl
+                        || (dl.len() > sl.len()
+                            && dl.ends_with(&sl)
+                            && dl.as_bytes()[dl.len() - sl.len() - 1] == b'.'))
             }),
             Self::IpCidr(cidr) => ctx.dest_ip.is_some_and(|ip| cidr.contains(&ip)),
             Self::Port(p) => ctx.dest_port == *p,

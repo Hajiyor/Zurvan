@@ -7,11 +7,21 @@ use std::time::{Duration, Instant};
 use bytes::{BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, PollSender};
 
 const KCP_CMD_PUSH: u8 = 81;
 const KCP_CMD_ACK: u8 = 82;
 const KCP_OVERHEAD: usize = 24;
+
+#[inline]
+const fn seq_lt(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) < 0
+}
+
+#[inline]
+const fn seq_ge(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) >= 0
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct KcpConfig {
@@ -141,14 +151,23 @@ impl KcpCore {
         self.cfg.mtu.saturating_sub(KCP_OVERHEAD).max(16)
     }
 
-    fn enqueue_send(&mut self, data: &[u8]) {
+    fn can_enqueue(&self) -> bool {
+        self.snd_queue.len() < self.cfg.max_queue_packets
+    }
+
+    fn enqueue_send(&mut self, data: &[u8]) -> Result<(), io::Error> {
         let mss = self.mss();
+        let needed = data.len().div_ceil(mss);
+        if self.snd_queue.len().saturating_add(needed) > self.cfg.max_queue_packets {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "kcp send queue full",
+            ));
+        }
         for chunk in data.chunks(mss) {
-            if self.snd_queue.len() >= self.cfg.max_queue_packets {
-                break;
-            }
             self.snd_queue.push_back(Bytes::copy_from_slice(chunk));
         }
+        Ok(())
     }
 
     fn input(&mut self, packet: &[u8]) -> Vec<Bytes> {
@@ -161,13 +180,13 @@ impl KcpCore {
             self.parse_una(seg.una);
             match seg.cmd {
                 KCP_CMD_ACK => {
-                    if now_ms >= seg.ts {
-                        let rtt = Duration::from_millis(u64::from(now_ms - seg.ts));
+                    if seq_ge(now_ms, seg.ts) {
+                        let rtt = Duration::from_millis(u64::from(now_ms.wrapping_sub(seg.ts)));
                         self.rto = (rtt * 2).clamp(self.cfg.rto_min, Duration::from_secs(2));
                     }
                     self.snd_buf.remove(&seg.sn);
                     for (sn, s) in &mut self.snd_buf {
-                        if *sn < seg.sn {
+                        if seq_lt(*sn, seg.sn) {
                             s.fastack = s.fastack.saturating_add(1);
                         }
                     }
@@ -175,8 +194,8 @@ impl KcpCore {
                 }
                 KCP_CMD_PUSH => {
                     self.ack_list.push((seg.sn, seg.ts));
-                    if seg.sn >= self.rcv_nxt
-                        && seg.sn < self.rcv_nxt.saturating_add(self.cfg.rcv_wnd as u32)
+                    if seq_ge(seg.sn, self.rcv_nxt)
+                        && seq_lt(seg.sn, self.rcv_nxt.wrapping_add(self.cfg.rcv_wnd as u32))
                     {
                         self.rcv_buf.entry(seg.sn).or_insert(seg.data);
                     }
@@ -194,7 +213,7 @@ impl KcpCore {
     }
 
     fn parse_una(&mut self, una: u32) {
-        self.snd_buf.retain(|sn, _| *sn >= una);
+        self.snd_buf.retain(|sn, _| seq_ge(*sn, una));
         self.update_una();
     }
 
@@ -287,7 +306,7 @@ impl KcpCore {
 
 pub struct KcpStream {
     app_rx: mpsc::Receiver<Bytes>,
-    app_tx: mpsc::Sender<Bytes>,
+    app_tx: PollSender<Bytes>,
     read_buf: BytesMut,
     cancel: CancellationToken,
 }
@@ -319,9 +338,11 @@ impl KcpStream {
                 tokio::select! {
                     biased;
                     () = task_cancel.cancelled() => break,
-                    maybe_app = app_out_rx.recv() => {
+                    maybe_app = app_out_rx.recv(), if kcp.can_enqueue() => {
                         if let Some(data) = maybe_app {
-                            kcp.enqueue_send(&data);
+                            if let Err(err) = kcp.enqueue_send(&data) {
+                                tracing::warn!(error = %err, "kcp enqueue_send overflow");
+                            }
                             for pkt in kcp.flush() {
                                 if pkt_tx.send(pkt).await.is_err() {
                                     task_cancel.cancel();
@@ -365,7 +386,7 @@ impl KcpStream {
 
         Self {
             app_rx: app_in_rx,
-            app_tx: app_out_tx,
+            app_tx: PollSender::new(app_out_tx),
             read_buf: BytesMut::new(),
             cancel,
         }
@@ -415,17 +436,22 @@ impl AsyncWrite for KcpStream {
             return Poll::Ready(Ok(0));
         }
         let this = self.get_mut();
-        let slice = &buf[..buf.len().min(16 * 1024)];
-        match this.app_tx.try_send(Bytes::copy_from_slice(slice)) {
-            Ok(()) => Poll::Ready(Ok(slice.len())),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
+        match this.app_tx.poll_reserve(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "kcp stream closed",
             ))),
+            Poll::Ready(Ok(())) => {
+                let slice = &buf[..buf.len().min(16 * 1024)];
+                match this.app_tx.send_item(Bytes::copy_from_slice(slice)) {
+                    Ok(()) => Poll::Ready(Ok(slice.len())),
+                    Err(_) => Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "kcp stream closed",
+                    ))),
+                }
+            }
         }
     }
 

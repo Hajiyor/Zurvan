@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -10,6 +10,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use zurvan_common::{Result, ZurvanError};
+use zurvan_config::ConfigFormat;
 
 use crate::management::{ControlPlane, DynamicUser};
 use crate::metrics::probe_process_resources;
@@ -45,7 +46,7 @@ impl ApiServer {
                     let cp = Arc::clone(&self.cp);
                     let child_cancel = cancel.child_token();
                     tokio::spawn(async move {
-                        if let Err(err) = handle_connection(stream, cp, child_cancel).await {
+                        if let Err(err) = Box::pin(handle_connection(stream, cp, child_cancel)).await {
                             debug!(error = %err, "API client connection closed");
                         }
                     });
@@ -61,22 +62,50 @@ async fn handle_connection(
     cp: Arc<ControlPlane>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let mut peek_buf = vec![0_u8; 4096];
+    let mut peek_buf = vec![0_u8; 8192];
     let n = stream.peek(&mut peek_buf).await.map_err(ZurvanError::Io)?;
     if n == 0 {
         return Ok(());
     }
     let head = String::from_utf8_lossy(&peek_buf[..n]);
-    let first_line = head.lines().next().unwrap_or("");
+    let head_only = head
+        .split_once("\r\n\r\n")
+        .map_or(head.as_ref(), |(h, _)| h);
+    let first_line = head_only.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path_and_query = parts.next().unwrap_or("/");
+    let (peek_path, _) = path_and_query
+        .split_once('?')
+        .unwrap_or((path_and_query, ""));
 
-    let is_ws = head
-        .lines()
-        .any(|l| l.to_ascii_lowercase().starts_with("upgrade: websocket"));
+    let is_ws = head_only.lines().any(|line| {
+        let Some((k, v)) = line.split_once(':') else {
+            return false;
+        };
+        k.trim().eq_ignore_ascii_case("upgrade") && v.trim().eq_ignore_ascii_case("websocket")
+    });
     if is_ws {
-        return handle_websocket(stream, path_and_query, cp, cancel).await;
+        let ws_auth = extract_auth_header(head_only);
+        if !cp.authorize(ws_auth) {
+            return write_http_response(
+                &mut stream,
+                "401 Unauthorized",
+                "application/json",
+                r#"{"error":"unauthorized"}"#,
+            )
+            .await;
+        }
+        if !is_supported_ws_path(peek_path) {
+            return write_http_response(
+                &mut stream,
+                "404 Not Found",
+                "application/json",
+                r#"{"error":"not found"}"#,
+            )
+            .await;
+        }
+        return handle_websocket(stream, peek_path, cp, cancel).await;
     }
 
     let mut req_buf = Vec::with_capacity(4096);
@@ -133,11 +162,11 @@ async fn handle_connection(
         req_buf.extend_from_slice(&chunk[..read_n]);
     }
 
-    let auth_header = header_str.lines().find_map(|line| {
+    let auth_header = extract_auth_header(&header_str);
+    let req_content_type = header_str.lines().find_map(|line| {
         let (k, v) = line.split_once(':')?;
-        if k.eq_ignore_ascii_case("authorization") {
-            let trimmed = v.trim();
-            Some(trimmed.strip_prefix("Bearer ").unwrap_or(trimmed))
+        if k.trim().eq_ignore_ascii_case("content-type") {
+            Some(v.trim())
         } else {
             None
         }
@@ -189,11 +218,11 @@ async fn handle_connection(
             )
         }
         ("GET", "/traffic") => {
-            let snap = cp.tracker().snapshot();
+            let (up, down) = cp.sample_traffic_rate();
             (
                 "200 OK",
                 "application/json",
-                json!({ "up": snap.total_bytes_up, "down": snap.total_bytes_down }).to_string(),
+                json!({ "up": up, "down": down }).to_string(),
             )
         }
         ("GET", "/connections") => {
@@ -243,10 +272,14 @@ async fn handle_connection(
             serde_json::to_string(&cp.list_users()).unwrap_or_else(|_| "[]".to_owned()),
         ),
         ("POST", "/api/v1/users") => match serde_json::from_str::<DynamicUser>(body) {
-            Ok(user) => {
-                cp.add_user(user);
-                ("200 OK", "application/json", r#"{"ok":true}"#.to_owned())
-            }
+            Ok(user) => match cp.add_user(user) {
+                Ok(()) => ("200 OK", "application/json", r#"{"ok":true}"#.to_owned()),
+                Err(err) => (
+                    "400 Bad Request",
+                    "application/json",
+                    json!({ "error": err.to_string() }).to_string(),
+                ),
+            },
             Err(err) => (
                 "400 Bad Request",
                 "application/json",
@@ -266,7 +299,8 @@ async fn handle_connection(
                 .unwrap_or_else(|_| "[]".to_owned()),
         ),
         ("POST", "/api/v1/reload") => {
-            match zurvan_config::load_from_str(body, Some(zurvan_config::ConfigFormat::Toml)) {
+            let format = detect_config_format(req_content_type);
+            match zurvan_config::load_from_str(body, format) {
                 Ok(cfg) => match cp.trigger_reload(cfg).await {
                     Ok(()) => (
                         "200 OK",
@@ -287,8 +321,9 @@ async fn handle_connection(
             }
         }
         ("DELETE", p) if p.starts_with("/api/v1/users/") => {
-            let id = &p["/api/v1/users/".len()..];
-            let removed = cp.remove_user(id);
+            let raw_id = p.strip_prefix("/api/v1/users/").unwrap_or("");
+            let id = percent_decode_simple(raw_id);
+            let removed = cp.remove_user(&id);
             (
                 "200 OK",
                 "application/json",
@@ -296,7 +331,8 @@ async fn handle_connection(
             )
         }
         ("DELETE", p) if p.starts_with("/connections/") => {
-            let id_str = &p["/connections/".len()..];
+            let raw_id = p.strip_prefix("/connections/").unwrap_or("");
+            let id_str = percent_decode_simple(raw_id);
             let killed = id_str.parse::<u64>().is_ok_and(|id| cp.kill_session(id));
             (
                 "200 OK",
@@ -305,7 +341,11 @@ async fn handle_connection(
             )
         }
         ("GET", p) if p.starts_with("/proxies/") && p.ends_with("/delay") => {
-            let name = p.trim_start_matches("/proxies/").trim_end_matches("/delay");
+            let raw_name = p
+                .strip_prefix("/proxies/")
+                .and_then(|s| s.strip_suffix("/delay"))
+                .unwrap_or("");
+            let name = percent_decode_simple(raw_name);
             let url = query_param(query, "url")
                 .unwrap_or_else(|| zurvan_core::DEFAULT_PING_URL.to_owned());
             let timeout_ms = query_param(query, "timeout")
@@ -313,7 +353,7 @@ async fn handle_connection(
                 .unwrap_or(5000);
             if let Some(engine) = cp.engine() {
                 let snap = engine.snapshot();
-                if let Some(ob) = snap.outbounds.get(name) {
+                if let Some(ob) = snap.outbounds.get(&name) {
                     let res = zurvan_core::real_delay_ping(
                         ob.as_ref(),
                         &url,
@@ -350,9 +390,11 @@ async fn handle_connection(
             }
         }
         ("GET", p) if p.starts_with("/proxies/") && p.ends_with("/tcping") => {
-            let name = p
-                .trim_start_matches("/proxies/")
-                .trim_end_matches("/tcping");
+            let raw_name = p
+                .strip_prefix("/proxies/")
+                .and_then(|s| s.strip_suffix("/tcping"))
+                .unwrap_or("");
+            let name = percent_decode_simple(raw_name);
             let timeout_ms = query_param(query, "timeout")
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(5000);
@@ -369,7 +411,7 @@ async fn handle_connection(
                     .and_then(zurvan_core::extract_outbound_endpoint);
                 if let Some((server, port)) = ep {
                     let res = zurvan_core::tcp_ping(
-                        name,
+                        &name,
                         server,
                         port,
                         Duration::from_millis(timeout_ms),
@@ -403,12 +445,13 @@ async fn handle_connection(
             }
         }
         ("PUT", p) if p.starts_with("/proxies/") => {
-            let group = &p["/proxies/".len()..];
+            let raw_group = p.strip_prefix("/proxies/").unwrap_or("");
+            let group = percent_decode_simple(raw_group);
             let target = serde_json::from_str::<serde_json::Value>(body)
                 .ok()
                 .and_then(|v| v.get("name")?.as_str().map(str::to_owned));
             match target {
-                Some(name) => match cp.switch_selector(group, &name) {
+                Some(name) => match cp.switch_selector(&group, &name) {
                     Ok(()) => ("204 No Content", "application/json", String::new()),
                     Err(err) => (
                         "404 Not Found",
@@ -433,6 +476,35 @@ async fn handle_connection(
     write_http_response(&mut stream, status, content_type, &resp_body).await
 }
 
+fn is_supported_ws_path(path: &str) -> bool {
+    matches!(path, "/ws/traffic" | "/traffic" | "/ws/connections" | "/connections")
+}
+
+fn extract_auth_header(headers: &str) -> Option<&str> {
+    headers.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if !k.trim().eq_ignore_ascii_case("authorization") {
+            return None;
+        }
+        let trimmed = v.trim();
+        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            Some(trimmed[7..].trim())
+        } else {
+            Some(trimmed)
+        }
+    })
+}
+
+fn detect_config_format(content_type: Option<&str>) -> Option<ConfigFormat> {
+    let ct = content_type?.split(';').next()?.trim().to_ascii_lowercase();
+    match ct.as_str() {
+        "application/json" => Some(ConfigFormat::Json),
+        "application/toml" | "text/toml" => Some(ConfigFormat::Toml),
+        "application/yaml" | "application/x-yaml" | "text/yaml" => Some(ConfigFormat::Yaml),
+        _ => None,
+    }
+}
+
 async fn handle_websocket(
     stream: TcpStream,
     path: &str,
@@ -443,16 +515,29 @@ async fn handle_websocket(
         .await
         .map_err(|e| ZurvanError::Protocol(format!("API websocket handshake failed: {e}")))?;
 
-    let mut ticker = tokio::time::interval(Duration::from_millis(50));
-    for _ in 0..3 {
+    let is_connections = path == "/ws/connections" || path == "/connections";
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    loop {
         tokio::select! {
             () = cancel.cancelled() => break,
+            incoming = ws.next() => {
+                match incoming {
+                    None | Some(Err(_) | Ok(Message::Close(_))) => break,
+                    Some(Ok(Message::Ping(data))) => {
+                        if ws.send(Message::Pong(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                }
+            }
             _ = ticker.tick() => {
-                let snap = cp.tracker().snapshot();
-                let payload = if path.starts_with("/ws/connections") {
+                let payload = if is_connections {
+                    let snap = cp.tracker().snapshot();
                     json!({ "active": snap.active_connections, "total": snap.total_connections }).to_string()
                 } else {
-                    json!({ "up": snap.total_bytes_up, "down": snap.total_bytes_down }).to_string()
+                    let (up, down) = cp.sample_traffic_rate();
+                    json!({ "up": up, "down": down }).to_string()
                 };
                 if ws.send(Message::Text(payload.into())).await.is_err() {
                     break;
@@ -475,7 +560,7 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     })
 }
 
-fn percent_decode_simple(input: &str) -> String {
+pub(crate) fn percent_decode_simple(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

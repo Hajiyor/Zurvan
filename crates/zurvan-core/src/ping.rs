@@ -192,7 +192,19 @@ pub async fn tcp_ping(
             };
         }
     };
-    let target = addrs[0];
+    let Some(&target) = addrs.first() else {
+        return TcpPingResult {
+            tag,
+            server,
+            port,
+            sent: samples,
+            received: 0,
+            min_ms: None,
+            avg_ms: None,
+            max_ms: None,
+            error: Some("DNS resolution returned no addresses".to_owned()),
+        };
+    };
     let dialer = zurvan_net::TcpDialer::new(zurvan_net::TcpDialerOptions {
         nodelay: true,
         fwmark: zurvan_net::default_outbound_fwmark(),

@@ -254,6 +254,14 @@ impl DialModeStream {
     }
 }
 
+impl Drop for DialModeStream {
+    fn drop(&mut self) {
+        if self.ttl_active {
+            let _ = self.restore_default_ttl();
+        }
+    }
+}
+
 impl AsyncRead for DialModeStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -432,7 +440,50 @@ impl AsyncWrite for DialModeStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        let this = &mut *self;
+        loop {
+            match &mut this.phase {
+                WritePhase::DrainingRemainder { buf, pos, .. } => {
+                    while *pos < buf.len() {
+                        match Pin::new(&mut this.inner).poll_write(cx, &buf[*pos..]) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(err)) => {
+                                this.phase = WritePhase::Idle;
+                                let _ = this.restore_default_ttl();
+                                return Poll::Ready(Err(err));
+                            }
+                            Poll::Ready(Ok(0)) => {
+                                this.phase = WritePhase::Idle;
+                                let _ = this.restore_default_ttl();
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::WriteZero,
+                                    "write zero draining dialMode remainder on shutdown",
+                                )));
+                            }
+                            Poll::Ready(Ok(n)) => {
+                                *pos += n;
+                                this.sent_bytes = this.sent_bytes.saturating_add(n as u64);
+                            }
+                        }
+                    }
+                    this.phase = WritePhase::Idle;
+                    let _ = this.restore_default_ttl();
+                }
+                WritePhase::RestoringTtl { sleep, .. } => match sleep.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(()) => {
+                        this.phase = WritePhase::Idle;
+                        let _ = this.restore_default_ttl();
+                    }
+                },
+                WritePhase::Idle => {
+                    if this.ttl_active {
+                        let _ = this.restore_default_ttl();
+                    }
+                    return Pin::new(&mut this.inner).poll_shutdown(cx);
+                }
+            }
+        }
     }
 }
 
@@ -536,8 +587,8 @@ fn check_socket_sent(stream: &TcpStream, _sent_bytes: u64) -> bool {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn check_socket_sent(_stream: &TcpStream, _sent_bytes: u64) -> bool {
-    true
+fn check_socket_sent(stream: &TcpStream, _sent_bytes: u64) -> bool {
+    matches!(stream.take_error(), Ok(None))
 }
 
 #[cfg(windows)]

@@ -7,6 +7,7 @@ pub mod kex;
 pub mod noise;
 pub mod replay;
 pub mod secret;
+pub mod sig;
 
 pub use aead::{AeadAlgorithm, AeadCipher};
 pub use hw::HardwareCryptoCaps;
@@ -22,6 +23,7 @@ pub use noise::{
 };
 pub use replay::ReplayFilter;
 pub use secret::{SecretBytes, SecretKey};
+pub use sig::verify_x509_tls13_signature;
 
 #[cfg(test)]
 mod tests {

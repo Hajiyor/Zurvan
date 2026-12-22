@@ -175,6 +175,36 @@ impl TailscaleInbound {
     }
 }
 
+fn extract_ip_dst(pkt: &[u8]) -> Option<IpAddr> {
+    if pkt.is_empty() {
+        return None;
+    }
+    match pkt[0] >> 4 {
+        4 if pkt.len() >= 20 => Some(IpAddr::V4(Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]))),
+        6 if pkt.len() >= 40 => {
+            let mut oct = [0_u8; 16];
+            oct.copy_from_slice(&pkt[24..40]);
+            Some(IpAddr::V6(std::net::Ipv6Addr::from(oct)))
+        }
+        _ => None,
+    }
+}
+
+fn extract_ip_src(pkt: &[u8]) -> Option<IpAddr> {
+    if pkt.is_empty() {
+        return None;
+    }
+    match pkt[0] >> 4 {
+        4 if pkt.len() >= 20 => Some(IpAddr::V4(Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]))),
+        6 if pkt.len() >= 40 => {
+            let mut oct = [0_u8; 16];
+            oct.copy_from_slice(&pkt[8..24]);
+            Some(IpAddr::V6(std::net::Ipv6Addr::from(oct)))
+        }
+        _ => None,
+    }
+}
+
 impl Inbound for TailscaleInbound {
     fn tag(&self) -> &str {
         &self.config.tag
@@ -200,11 +230,7 @@ impl Inbound for TailscaleInbound {
             let ctrl_disco = Arc::clone(&self.disco);
             let ctrl_cancel = cancel.child_token();
             let advertised_ep = if local_addr.ip().is_unspecified() {
-                parse_control_url(&self.config.control_url)
-                    .ok()
-                    .and_then(|(_, h, _)| h.parse::<IpAddr>().ok())
-                    .map(|ip| vec![SocketAddr::new(ip, local_addr.port()).to_string()])
-                    .unwrap_or_default()
+                Vec::new()
             } else {
                 vec![local_addr.to_string()]
             };
@@ -251,13 +277,18 @@ impl Inbound for TailscaleInbound {
                 ..TunStackConfig::default()
             });
             let stack = Arc::new(stack);
-            let sessions: Arc<Mutex<HashMap<u32, (SocketAddr, WgTransportSession)>>> =
+            let sessions: Arc<Mutex<HashMap<u32, (SocketAddr, [u8; 32], WgTransportSession)>>> =
                 Arc::new(Mutex::new(HashMap::new()));
-            let last_peer_idx: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+            let ip_to_session: Arc<Mutex<HashMap<IpAddr, u32>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let key_to_session: Arc<Mutex<HashMap<[u8; 32], u32>>> =
+                Arc::new(Mutex::new(HashMap::new()));
 
             let egress_sock = Arc::clone(&sock);
             let egress_sessions = Arc::clone(&sessions);
-            let egress_last_idx = Arc::clone(&last_peer_idx);
+            let egress_ip_map = Arc::clone(&ip_to_session);
+            let egress_key_map = Arc::clone(&key_to_session);
+            let egress_netmap = Arc::clone(&self.netmap);
             let egress_cancel = cancel.child_token();
             let mut egress_rx = channels.egress_packets;
             let egress_task = tokio::spawn(async move {
@@ -267,10 +298,20 @@ impl Inbound for TailscaleInbound {
                         () = egress_cancel.cancelled() => break,
                         maybe_pkt = egress_rx.recv() => {
                             let Some(pkt) = maybe_pkt else { break };
-                            let idx = *egress_last_idx.lock().await;
-                            let Some(idx) = idx else { continue };
+                            let Some(dst_ip) = extract_ip_dst(&pkt) else { continue };
+                            let mut target_idx = egress_ip_map.lock().await.get(&dst_ip).copied();
+                            if target_idx.is_none() {
+                                let peer_key = egress_netmap
+                                    .read()
+                                    .ok()
+                                    .and_then(|nm| nm.select_peer_for_ip(dst_ip, None).map(|p| p.node_key));
+                                if let Some(pk) = peer_key {
+                                    target_idx = egress_key_map.lock().await.get(&pk).copied();
+                                }
+                            }
+                            let Some(idx) = target_idx else { continue };
                             let mut map = egress_sessions.lock().await;
-                            if let Some((peer_addr, sess)) = map.get_mut(&idx)
+                            if let Some((peer_addr, _pk, sess)) = map.get_mut(&idx)
                                 && let Ok(enc) = sess.encrypt_transport_packet(&pkt)
                             {
                                 let _ = egress_sock.send_to(&enc, *peer_addr).await;
@@ -344,6 +385,18 @@ impl Inbound for TailscaleInbound {
                         }
                         if is_disco_packet(pkt) {
                             debug!(peer = %peer_addr, len = n, "received tailscale DISCO probe");
+                            let disc_body = &pkt[DISCO_MAGIC.len() + 32..];
+                            if let Ok(DiscoMessage::Ping { tx_id, .. }) = decode_disco_message(disc_body) {
+                                let pong_body = encode_disco_message(&DiscoMessage::Pong {
+                                    tx_id,
+                                    src: peer_addr,
+                                });
+                                let mut pong_wire = Vec::with_capacity(DISCO_MAGIC.len() + 32 + pong_body.len());
+                                pong_wire.extend_from_slice(&DISCO_MAGIC);
+                                pong_wire.extend_from_slice(&self.state.disco_public_key());
+                                pong_wire.extend_from_slice(&pong_body);
+                                let _ = sock.send_to(&pong_wire, peer_addr).await;
+                            }
                             continue;
                         }
                         let msg_type = u32::from_le_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]);
@@ -355,25 +408,33 @@ impl Inbound for TailscaleInbound {
                                     [0; 3],
                                     None,
                                 ) {
+                                    let allow_keys: Vec<[u8; 32]> = self
+                                        .netmap
+                                        .read()
+                                        .map(|nm| nm.peers.iter().map(|p| p.node_key).collect())
+                                        .unwrap_or_default();
+                                    let allow_ref = (!allow_keys.is_empty()).then_some(allow_keys.as_slice());
                                     let local_idx = rand::random::<u32>().max(1);
-                                    if let Ok((resp_bytes, sess)) =
-                                        responder.handle_initiation(pkt, local_idx)
+                                    if let Ok((resp_bytes, sess, peer_key)) =
+                                        responder.handle_initiation_with_peer(pkt, local_idx, allow_ref)
                                     {
                                         let _ = sock.send_to(&resp_bytes, peer_addr).await;
-                                        sessions.lock().await.insert(local_idx, (peer_addr, sess));
-                                        *last_peer_idx.lock().await = Some(local_idx);
+                                        sessions.lock().await.insert(local_idx, (peer_addr, peer_key, sess));
+                                        key_to_session.lock().await.insert(peer_key, local_idx);
                                     }
                                 }
                             }
                             WG_TYPE_TRANSPORT_DATA if pkt.len() >= 16 => {
                                 let rx_idx = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
                                 let mut map = sessions.lock().await;
-                                if let Some((stored_peer, sess)) = map.get_mut(&rx_idx) {
+                                if let Some((stored_peer, _pk, sess)) = map.get_mut(&rx_idx) {
                                     *stored_peer = peer_addr;
                                     if let Ok(ip_pkt) = sess.decrypt_transport_packet(pkt)
                                         && !ip_pkt.is_empty()
                                     {
-                                        *last_peer_idx.lock().await = Some(rx_idx);
+                                        if let Some(src_ip) = extract_ip_src(&ip_pkt) {
+                                            ip_to_session.lock().await.insert(src_ip, rx_idx);
+                                        }
                                         let _ = stack.ingest_packet(&ip_pkt);
                                     }
                                 }
@@ -459,6 +520,7 @@ pub struct TailscaleOutbound {
     derp_clients: dashmap::DashMap<String, Arc<DerpClient>>,
     dialer: Option<Arc<dyn Dialer>>,
     sync_lock: Arc<Mutex<()>>,
+    last_synced: Arc<RwLock<Option<Instant>>>,
     peer_connect_lock: Arc<Mutex<()>>,
 }
 
@@ -489,6 +551,7 @@ impl TailscaleOutbound {
             derp_clients: dashmap::DashMap::new(),
             dialer: None,
             sync_lock: Arc::new(Mutex::new(())),
+            last_synced: Arc::new(RwLock::new(None)),
             peer_connect_lock: Arc::new(Mutex::new(())),
         })
     }
@@ -529,11 +592,25 @@ impl TailscaleOutbound {
     }
 
     async fn ensure_synced(&self) -> Result<()> {
-        if !self.netmap.read().map_or(true, |m| m.peers.is_empty()) {
+        let is_fresh = self.netmap.read().is_ok_and(|m| !m.peers.is_empty())
+            && self
+                .last_synced
+                .read()
+                .ok()
+                .and_then(|g| *g)
+                .is_none_or(|t| t.elapsed() < Duration::from_secs(300));
+        if is_fresh {
             return Ok(());
         }
         let _guard = self.sync_lock.lock().await;
-        if !self.netmap.read().map_or(true, |m| m.peers.is_empty()) {
+        let still_fresh = self.netmap.read().is_ok_and(|m| !m.peers.is_empty())
+            && self
+                .last_synced
+                .read()
+                .ok()
+                .and_then(|g| *g)
+                .is_none_or(|t| t.elapsed() < Duration::from_secs(300));
+        if still_fresh {
             return Ok(());
         }
         let ctrl_cfg = TailscaleControlConfig {
@@ -575,6 +652,9 @@ impl TailscaleOutbound {
         }
         if let Ok(mut guard) = self.netmap.write() {
             *guard = netmap;
+        }
+        if let Ok(mut ts) = self.last_synced.write() {
+            *ts = Some(Instant::now());
         }
     }
 

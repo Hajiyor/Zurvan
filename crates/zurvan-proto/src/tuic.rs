@@ -311,9 +311,64 @@ pub struct TuicOutboundConfig {
     pub connect_timeout: std::time::Duration,
 }
 
+type TuicReassemblySlot = (u8, Address, std::collections::BTreeMap<u8, Bytes>);
+
+#[derive(Debug)]
+pub struct TuicUdpReassembler {
+    max_in_flight: usize,
+    in_flight: DashMap<(u16, u16), TuicReassemblySlot>,
+}
+
+impl TuicUdpReassembler {
+    pub fn new(max_in_flight: usize) -> Self {
+        Self {
+            max_in_flight: max_in_flight.max(16),
+            in_flight: DashMap::new(),
+        }
+    }
+
+    pub fn push(&self, pkt: TuicPacket) -> Option<(u16, Address, Bytes)> {
+        if pkt.frag_total <= 1 {
+            return Some((pkt.assoc_id, pkt.address, pkt.payload));
+        }
+        let key = (pkt.assoc_id, pkt.pkt_id);
+        if !self.in_flight.contains_key(&key) && self.in_flight.len() >= self.max_in_flight {
+            return None;
+        }
+        let complete = {
+            let mut entry = self
+                .in_flight
+                .entry(key)
+                .or_insert_with(|| (pkt.frag_total, pkt.address.clone(), std::collections::BTreeMap::new()));
+            entry.2.insert(pkt.frag_id, pkt.payload);
+            entry.2.len() == usize::from(entry.0)
+        };
+        if complete && let Some((_, (_, addr, parts))) = self.in_flight.remove(&key) {
+            let total: usize = parts.values().map(Bytes::len).sum();
+            let mut combined = BytesMut::with_capacity(total);
+            for part in parts.into_values() {
+                combined.put_slice(&part);
+            }
+            return Some((pkt.assoc_id, addr, combined.freeze()));
+        }
+        None
+    }
+}
+
+type TuicUdpTx = tokio::sync::mpsc::Sender<(Bytes, Address)>;
+type TuicUdpRx = tokio::sync::mpsc::Receiver<(Bytes, Address)>;
+
 struct TuicSession {
     _endpoint: quinn::Endpoint,
     conn: quinn::Connection,
+    udp_sessions: std::sync::Arc<DashMap<u16, TuicUdpTx>>,
+    udp_demux_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TuicSession {
+    fn drop(&mut self) {
+        self.udp_demux_task.abort();
+    }
 }
 
 impl std::fmt::Debug for TuicSession {
@@ -330,7 +385,16 @@ pub struct TuicUdpPacketConn {
     assoc_id: u16,
     next_pkt_id: std::sync::atomic::AtomicU16,
     assoc_table: std::sync::Arc<TuicUdpAssocTable>,
+    rx: tokio::sync::Mutex<TuicUdpRx>,
+    udp_sessions: std::sync::Arc<DashMap<u16, TuicUdpTx>>,
     local_addr: std::net::SocketAddr,
+}
+
+impl Drop for TuicUdpPacketConn {
+    fn drop(&mut self) {
+        self.udp_sessions.remove(&self.assoc_id);
+        self.assoc_table.dissociate(self.assoc_id);
+    }
 }
 
 impl TuicUdpPacketConn {
@@ -338,6 +402,8 @@ impl TuicUdpPacketConn {
         conn: quinn::Connection,
         assoc_id: u16,
         assoc_table: std::sync::Arc<TuicUdpAssocTable>,
+        rx: TuicUdpRx,
+        udp_sessions: std::sync::Arc<DashMap<u16, TuicUdpTx>>,
     ) -> Self {
         let local_addr = std::net::SocketAddr::new(
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -348,6 +414,8 @@ impl TuicUdpPacketConn {
             assoc_id,
             next_pkt_id: std::sync::atomic::AtomicU16::new(1),
             assoc_table,
+            rx: tokio::sync::Mutex::new(rx),
+            udp_sessions,
             local_addr,
         }
     }
@@ -359,23 +427,15 @@ impl zurvan_common::PacketConn for TuicUdpPacketConn {
         buf: &'a mut [u8],
     ) -> zurvan_common::BoxFuture<'a, Result<(usize, zurvan_common::Address)>> {
         Box::pin(async move {
-            loop {
-                let raw = self
-                    .conn
-                    .read_datagram()
-                    .await
-                    .map_err(|e| ZurvanError::Protocol(format!("TUIC UDP recv: {e}")))?;
-                let Ok(pkt) = decode_tuic_packet(&raw) else {
-                    continue;
-                };
-                if pkt.assoc_id != self.assoc_id {
-                    continue;
-                }
-                let _ = self.assoc_table.touch(self.assoc_id);
-                let n = pkt.payload.len().min(buf.len());
-                buf[..n].copy_from_slice(&pkt.payload[..n]);
-                return Ok((n, pkt.address));
-            }
+            let mut rx = self.rx.lock().await;
+            let (payload, address) = rx
+                .recv()
+                .await
+                .ok_or(ZurvanError::Closed("TUIC UDP session closed"))?;
+            let _ = self.assoc_table.touch(self.assoc_id);
+            let n = payload.len().min(buf.len());
+            buf[..n].copy_from_slice(&payload[..n]);
+            Ok((n, address))
         })
     }
 
@@ -421,6 +481,7 @@ impl zurvan_common::PacketConn for TuicUdpPacketConn {
 
     fn close(&self) -> zurvan_common::BoxFuture<'_, Result<()>> {
         Box::pin(async move {
+            self.udp_sessions.remove(&self.assoc_id);
             self.assoc_table.dissociate(self.assoc_id);
             if let Ok(mut uni) = self.conn.open_uni().await {
                 let frame = encode_tuic_dissociate(self.assoc_id);
@@ -435,6 +496,8 @@ impl zurvan_common::PacketConn for TuicUdpPacketConn {
 #[derive(Debug)]
 pub struct TuicOutbound {
     config: TuicOutboundConfig,
+    insecure: bool,
+    alpn: Vec<Vec<u8>>,
     session: tokio::sync::Mutex<Option<std::sync::Arc<TuicSession>>>,
     assoc_table: std::sync::Arc<TuicUdpAssocTable>,
     next_assoc_id: std::sync::atomic::AtomicU16,
@@ -444,14 +507,30 @@ impl TuicOutbound {
     pub fn new(config: TuicOutboundConfig) -> Self {
         Self {
             config,
+            insecure: false,
+            alpn: vec![b"h3".to_vec()],
             session: tokio::sync::Mutex::new(None),
             assoc_table: std::sync::Arc::new(TuicUdpAssocTable::new(1024, Duration::from_secs(60))),
             next_assoc_id: std::sync::atomic::AtomicU16::new(1),
         }
     }
 
+    #[must_use]
+    pub const fn with_insecure(mut self, insecure: bool) -> Self {
+        self.insecure = insecure;
+        self
+    }
+
+    #[must_use]
+    pub fn with_alpn(mut self, alpn: Vec<Vec<u8>>) -> Self {
+        if !alpn.is_empty() {
+            self.alpn = alpn;
+        }
+        self
+    }
+
     async fn connect_fresh_session(&self) -> Result<std::sync::Arc<TuicSession>> {
-        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
         use zurvan_transport::{QuicCongestionControl, QuicOptions, bind_quic_client};
 
         let remote_addr =
@@ -465,6 +544,12 @@ impl TuicOutbound {
                     ))
                 })?;
 
+        if self.insecure {
+            tracing::warn!(
+                tag = %self.config.tag,
+                "TUIC insecure TLS mode requested; bind_quic_client does not yet expose skip-verify"
+            );
+        }
         let cc = match self
             .config
             .congestion_control
@@ -477,10 +562,14 @@ impl TuicOutbound {
         };
         let quic_opts = QuicOptions {
             congestion: cc,
-            alpn: vec![b"h3".to_vec()],
+            alpn: self.alpn.clone(),
             ..QuicOptions::default()
         };
-        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let bind_addr = if remote_addr.is_ipv6() {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        };
         let endpoint = bind_quic_client(bind_addr, None, &quic_opts)?;
         let sni = if self.config.server_name.is_empty() {
             self.config.server.as_str()
@@ -512,9 +601,29 @@ impl TuicOutbound {
             .map_err(|e| ZurvanError::Protocol(format!("TUIC write auth: {e}")))?;
         let _ = auth_uni.finish();
 
+        let udp_sessions: std::sync::Arc<DashMap<u16, TuicUdpTx>> =
+            std::sync::Arc::new(DashMap::new());
+        let demux_sessions = std::sync::Arc::clone(&udp_sessions);
+        let demux_conn = conn.clone();
+        let udp_demux_task = tokio::spawn(async move {
+            let reassembler = TuicUdpReassembler::new(256);
+            while let Ok(raw) = demux_conn.read_datagram().await {
+                let Ok(pkt) = decode_tuic_packet(&raw) else {
+                    continue;
+                };
+                if let Some((aid, addr, payload)) = reassembler.push(pkt)
+                    && let Some(tx) = demux_sessions.get(&aid)
+                {
+                    let _ = tx.try_send((payload, addr));
+                }
+            }
+        });
+
         Ok(std::sync::Arc::new(TuicSession {
             _endpoint: endpoint,
             conn,
+            udp_sessions,
+            udp_demux_task,
         }))
     }
 
@@ -580,10 +689,14 @@ impl TuicOutbound {
         let (session, _) = self.get_or_connect_session().await?;
         let assoc_id = self.next_assoc_id.fetch_add(1, Ordering::Relaxed);
         self.assoc_table.touch(assoc_id)?;
+        let (tx, rx) = tokio::sync::mpsc::channel(128);
+        session.udp_sessions.insert(assoc_id, tx);
         Ok(Box::new(TuicUdpPacketConn::new(
             session.conn.clone(),
             assoc_id,
             std::sync::Arc::clone(&self.assoc_table),
+            rx,
+            std::sync::Arc::clone(&session.udp_sessions),
         )))
     }
 }

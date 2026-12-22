@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use zurvan_common::ConnectionTracker;
 use zurvan_config::{Config, ServiceConfig};
 use zurvan_core::ZurvanEngine;
@@ -25,12 +25,19 @@ pub struct RuntimeServices {
     pub cache_file: Option<Arc<CacheFile>>,
     pub ntp: Option<Arc<NtpService>>,
     pub rest_addr: Option<SocketAddr>,
+    pub metrics_addr: Option<SocketAddr>,
     pub grpc_addr: Option<SocketAddr>,
     pub ssm_addr: Option<SocketAddr>,
+    store_selected: bool,
+    save_cache_on_shutdown: bool,
     cancel: CancellationToken,
 }
 
 impl RuntimeServices {
+    pub fn update_api_secret(&self, secret: Option<String>) {
+        self.control_plane.update_auth_token(secret);
+    }
+
     #[allow(clippy::too_many_lines)]
     pub async fn start(
         cfg: &Config,
@@ -49,11 +56,16 @@ impl RuntimeServices {
             Some(Arc::clone(&engine)),
             secret,
         );
+        control_plane.sync_selectors_from_list(engine.selectors());
 
         let mut cache_file = None;
+        let mut store_selected = false;
+        let mut save_cache_on_shutdown = false;
         if let Some(cf) = &cfg.experimental.cache_file
             && cf.enabled
         {
+            store_selected = cf.store_selected;
+            save_cache_on_shutdown = cf.store_selected || cf.store_fakeip || cf.store_rdrc;
             let path = cf
                 .path
                 .clone()
@@ -63,7 +75,9 @@ impl RuntimeServices {
                     let opened = Arc::new(opened);
                     if cf.store_selected {
                         for (tag, selected) in opened.all_selected() {
-                            let _ = control_plane.switch_selector(&tag, &selected);
+                            if let Err(err) = control_plane.switch_selector(&tag, &selected) {
+                                debug!(group = %tag, selected = %selected, error = %err, "deferred cached selector restore");
+                            }
                         }
                     }
                     cache_file = Some(opened);
@@ -73,34 +87,65 @@ impl RuntimeServices {
         }
 
         let mut rest_addr = None;
-        if let Some(api_cfg) = &cfg.api
-            && let Some(listen_str) = api_cfg
-                .rest_listen
-                .as_deref()
-                .or(api_cfg.metrics_listen.as_deref())
-        {
-            match listen_str.parse::<SocketAddr>() {
-                Ok(addr) => match ApiServer::bind(addr, Arc::clone(&control_plane)).await {
-                    Ok(srv) => {
-                        let bound = srv.local_addr();
-                        rest_addr = Some(bound);
-                        info!(addr = %bound, "Control Plane / Clash / Metrics API listening");
-                        tokio::spawn(srv.serve(cancel.clone()));
-                    }
+        let mut metrics_addr = None;
+        if let Some(api_cfg) = &cfg.api {
+            let mut bound_rest_str: Option<&str> = None;
+            if let Some(listen_str) = api_cfg.rest_listen.as_deref() {
+                bound_rest_str = Some(listen_str);
+                match listen_str.parse::<SocketAddr>() {
+                    Ok(addr) => match ApiServer::bind(addr, Arc::clone(&control_plane)).await {
+                        Ok(srv) => {
+                            let bound = srv.local_addr();
+                            rest_addr = Some(bound);
+                            info!(addr = %bound, "Control Plane / Clash / Metrics API listening");
+                            tokio::spawn(srv.serve(cancel.clone()));
+                        }
+                        Err(err) => warn_invalid_listen("rest-api", listen_str, &err),
+                    },
                     Err(err) => warn_invalid_listen("rest-api", listen_str, &err),
-                },
-                Err(err) => warn_invalid_listen("rest-api", listen_str, &err),
+                }
+            }
+            if let Some(listen_str) = api_cfg.metrics_listen.as_deref()
+                && bound_rest_str != Some(listen_str)
+            {
+                match listen_str.parse::<SocketAddr>() {
+                    Ok(addr) => match ApiServer::bind(addr, Arc::clone(&control_plane)).await {
+                        Ok(srv) => {
+                            let bound = srv.local_addr();
+                            metrics_addr = Some(bound);
+                            info!(addr = %bound, "Metrics API listening");
+                            tokio::spawn(srv.serve(cancel.clone()));
+                        }
+                        Err(err) => warn_invalid_listen("metrics-api", listen_str, &err),
+                    },
+                    Err(err) => warn_invalid_listen("metrics-api", listen_str, &err),
+                }
             }
         }
 
         let mut grpc_addr = None;
+        let default_services = vec![
+            V2RayServiceKind::StatsService,
+            V2RayServiceKind::HandlerService,
+            V2RayServiceKind::RoutingService,
+            V2RayServiceKind::LoggerService,
+        ];
         let v2_listen = cfg
             .experimental
             .v2ray_api
             .as_ref()
-            .and_then(|v| v.listen.as_deref())
-            .or_else(|| cfg.api.as_ref().and_then(|a| a.grpc_listen.as_deref()));
-        if let Some(listen_str) = v2_listen {
+            .and_then(|v| v.listen.as_deref());
+        let api_grpc_listen = cfg.api.as_ref().and_then(|a| a.grpc_listen.as_deref());
+        let mut grpc_targets: Vec<&str> = Vec::new();
+        if let Some(v) = v2_listen {
+            grpc_targets.push(v);
+        }
+        if let Some(a) = api_grpc_listen
+            && !grpc_targets.contains(&a)
+        {
+            grpc_targets.push(a);
+        }
+        for listen_str in grpc_targets {
             let services: Vec<V2RayServiceKind> = cfg
                 .experimental
                 .v2ray_api
@@ -112,14 +157,7 @@ impl RuntimeServices {
                         .collect()
                 })
                 .filter(|v: &Vec<_>| !v.is_empty())
-                .unwrap_or_else(|| {
-                    vec![
-                        V2RayServiceKind::StatsService,
-                        V2RayServiceKind::HandlerService,
-                        V2RayServiceKind::RoutingService,
-                        V2RayServiceKind::LoggerService,
-                    ]
-                });
+                .unwrap_or_else(|| default_services.clone());
             let disp = Arc::new(V2RayApiDispatcher::new(
                 Arc::clone(&control_plane),
                 services,
@@ -127,7 +165,10 @@ impl RuntimeServices {
             match listen_str.parse::<SocketAddr>() {
                 Ok(addr) => match V2RayGrpcServer::bind(addr, disp).await {
                     Ok(srv) => {
-                        grpc_addr = Some(srv.local_addr());
+                        let bound = srv.local_addr();
+                        if grpc_addr.is_none() {
+                            grpc_addr = Some(bound);
+                        }
                         tokio::spawn(srv.serve(cancel.clone()));
                     }
                     Err(err) => warn_invalid_listen("v2ray-grpc", listen_str, &err),
@@ -151,7 +192,9 @@ impl RuntimeServices {
                     let interval = Duration::from_secs((*interval_secs).max(30));
                     tokio::spawn(async move {
                         loop {
-                            let _ = runner.sync_once(Duration::from_secs(4)).await;
+                            if let Err(err) = runner.sync_once(Duration::from_secs(4)).await {
+                                warn!(error = %err, "NTP sync failed");
+                            }
                             tokio::select! {
                                 biased;
                                 () = tok.cancelled() => break,
@@ -172,11 +215,49 @@ impl RuntimeServices {
                         domains: domains.clone(),
                     };
                     #[cfg(target_os = "linux")]
-                    for args in rcfg.build_resolvectl_args() {
-                        let _ = std::process::Command::new("resolvectl").args(&args).status();
+                    {
+                        let tok = cancel.clone();
+                        let iface = interface.clone();
+                        tokio::spawn(async move {
+                            for args in rcfg.build_resolvectl_args() {
+                                match tokio::process::Command::new("resolvectl")
+                                    .args(&args)
+                                    .status()
+                                    .await
+                                {
+                                    Ok(status) if status.success() => {}
+                                    Ok(status) => {
+                                        warn!(?args, status = ?status.code(), "resolvectl returned non-zero status");
+                                    }
+                                    Err(err) => {
+                                        warn!(?args, error = %err, "failed to invoke resolvectl");
+                                    }
+                                }
+                            }
+                            tok.cancelled().await;
+                            match tokio::process::Command::new("resolvectl")
+                                .args(["revert", &iface])
+                                .status()
+                                .await
+                            {
+                                Ok(status) if status.success() => {}
+                                Ok(status) => {
+                                    warn!(interface = %iface, status = ?status.code(), "resolvectl revert returned non-zero status");
+                                }
+                                Err(err) => {
+                                    warn!(interface = %iface, error = %err, "failed to revert resolvectl configuration");
+                                }
+                            }
+                        });
                     }
                     #[cfg(not(target_os = "linux"))]
-                    let _ = rcfg;
+                    {
+                        let _ = rcfg;
+                        warn!(
+                            interface = %interface,
+                            "resolved service is only supported on Linux"
+                        );
+                    }
                 }
                 ServiceConfig::SsmApi {
                     listen,
@@ -197,7 +278,9 @@ impl RuntimeServices {
                         Err(err) => warn_invalid_listen("ssm-api", &listen_str, &err),
                     }
                 }
-                ServiceConfig::Derp { .. } => {}
+                ServiceConfig::Derp { .. } => {
+                    debug!("DERP service is managed by zurvan-core");
+                }
             }
         }
 
@@ -206,16 +289,23 @@ impl RuntimeServices {
             cache_file,
             ntp,
             rest_addr,
+            metrics_addr,
             grpc_addr,
             ssm_addr,
+            store_selected,
+            save_cache_on_shutdown,
             cancel,
         }
     }
 
     pub fn shutdown(&self) {
-        if let Some(cf) = &self.cache_file {
-            for (group, selected) in self.control_plane.list_selectors() {
-                cf.set_selected(&group, &selected);
+        if self.save_cache_on_shutdown
+            && let Some(cf) = &self.cache_file
+        {
+            if self.store_selected {
+                for (group, selected) in self.control_plane.list_selectors() {
+                    cf.set_selected(&group, &selected);
+                }
             }
             if let Err(err) = cf.save() {
                 warn!(error = %err, "failed to save cache_file on shutdown");

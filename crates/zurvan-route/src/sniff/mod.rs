@@ -153,7 +153,11 @@ fn is_rdp_connection_request(buf: &[u8]) -> bool {
         return false;
     }
     let tpkt_len = usize::from(u16::from_be_bytes([buf[2], buf[3]]));
-    tpkt_len >= 11 && buf[5] == 0xE0
+    if tpkt_len < 11 || buf.len() < tpkt_len {
+        return false;
+    }
+    let x224_len = usize::from(buf[4]);
+    x224_len >= 6 && x224_len + 5 <= tpkt_len && buf[5] == 0xE0
 }
 
 fn is_stun_packet(buf: &[u8]) -> bool {
@@ -161,11 +165,16 @@ fn is_stun_packet(buf: &[u8]) -> bool {
 }
 
 fn is_dtls_client_hello(buf: &[u8]) -> bool {
-    buf.len() >= 25
-        && buf[0] == 22
-        && buf[1] == 0xFE
-        && (buf[2] == 0xFF || buf[2] == 0xFD)
-        && buf[13] == 1
+    if buf.len() < 25
+        || buf[0] != 22
+        || buf[1] != 0xFE
+        || (buf[2] != 0xFF && buf[2] != 0xFD)
+        || buf[13] != 1
+    {
+        return false;
+    }
+    let rec_len = usize::from(u16::from_be_bytes([buf[11], buf[12]]));
+    (12..=16_384).contains(&rec_len) && buf.len() >= 13 + rec_len
 }
 
 #[derive(Debug)]
@@ -222,34 +231,58 @@ impl<S: ProxyStream> ProxyStream for PeekedStream<S> {
             None
         }
     }
+
+    fn as_tcp_stream(&self) -> Option<&tokio::net::TcpStream> {
+        if self.peeked.is_empty() {
+            self.inner.as_tcp_stream()
+        } else {
+            None
+        }
+    }
 }
 
 pub async fn sniff_stream<S: ProxyStream>(
     mut stream: S,
     config: SniffConfig,
 ) -> Result<(Option<SniffResult>, PeekedStream<S>)> {
-    let mut buf = vec![0_u8; config.max_peek_bytes.clamp(64, 16 * 1024)];
-    let sniffed = match tokio::time::timeout(config.timeout, stream.read(&mut buf)).await {
-        Ok(Ok(n)) if n > 0 => {
-            buf.truncate(n);
-            let res = sniff_tcp(&buf);
-            return Ok((
-                res,
-                PeekedStream {
-                    peeked: Bytes::from(buf),
-                    inner: stream,
-                },
-            ));
+    let max_bytes = config.max_peek_bytes.clamp(64, 16 * 1024);
+    let mut buf = vec![0_u8; max_bytes];
+    let mut filled = 0_usize;
+    let deadline = tokio::time::Instant::now() + config.timeout;
+
+    while filled < max_bytes {
+        let read_fut = stream.read(&mut buf[filled..]);
+        match tokio::time::timeout_at(deadline, read_fut).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => {
+                filled += n;
+                if let Some(res) = sniff_tcp(&buf[..filled]) {
+                    buf.truncate(filled);
+                    return Ok((
+                        Some(res),
+                        PeekedStream {
+                            peeked: Bytes::from(buf),
+                            inner: stream,
+                        },
+                    ));
+                }
+                if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Ok(Err(err)) => return Err(err.into()),
         }
-        Ok(Ok(_)) | Err(_) => {
-            buf.clear();
-            None
-        }
-        Ok(Err(err)) => return Err(err.into()),
+    }
+
+    buf.truncate(filled);
+    let final_res = if filled > 0 {
+        sniff_tcp(&buf)
+    } else {
+        None
     };
 
     Ok((
-        sniffed,
+        final_res,
         PeekedStream {
             peeked: Bytes::from(buf),
             inner: stream,

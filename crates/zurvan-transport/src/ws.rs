@@ -22,6 +22,7 @@ pub struct WsConfig {
     pub early_data_header: String,
     pub max_early_data: usize,
     pub extra_headers: Vec<(String, String)>,
+    pub use_tls: bool,
 }
 
 impl Default for WsConfig {
@@ -32,6 +33,7 @@ impl Default for WsConfig {
             early_data_header: "Sec-WebSocket-Protocol".to_owned(),
             max_early_data: 2048,
             extra_headers: Vec::new(),
+            use_tls: false,
         }
     }
 }
@@ -45,7 +47,26 @@ pub struct WsStream<S> {
 
 impl<S: ProxyStream> WsStream<S> {
     pub async fn connect(stream: S, config: &WsConfig, early_data: &[u8]) -> Result<Self> {
-        let uri = format!("ws://{}{}", config.host, config.path);
+        let scheme = if config.use_tls { "wss" } else { "ws" };
+        Self::connect_with_scheme(stream, config, early_data, scheme).await
+    }
+
+    pub async fn connect_wss(stream: S, config: &WsConfig, early_data: &[u8]) -> Result<Self> {
+        Self::connect_with_scheme(stream, config, early_data, "wss").await
+    }
+
+    pub async fn connect_with_scheme(
+        stream: S,
+        config: &WsConfig,
+        early_data: &[u8],
+        scheme: &str,
+    ) -> Result<Self> {
+        if scheme != "ws" && scheme != "wss" {
+            return Err(ZurvanError::Protocol(format!(
+                "invalid WebSocket scheme '{scheme}'"
+            )));
+        }
+        let uri = format!("{scheme}://{}{}", config.host, config.path);
         let mut builder = Request::builder()
             .method("GET")
             .uri(&uri)

@@ -476,7 +476,9 @@ impl PacketConn for Socks5UdpConn {
         Box::pin(async move {
             let client = *self.client_udp_addr.lock().await;
             let Some(client_addr) = client else {
-                return Ok(0);
+                return Err(ZurvanError::Protocol(
+                    "SOCKS5 UDP reply attempted before first client packet".to_owned(),
+                ));
             };
             let packet = encode_socks5_udp_packet(src_addr, buf)?;
             self.socket.send_to(&packet, client_addr).await?;

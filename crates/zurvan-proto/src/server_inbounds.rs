@@ -19,14 +19,14 @@ use crate::hysteria2::{
     read_hy2_tcp_request, write_hy2_tcp_response,
 };
 use crate::inbound::SessionHandler;
-use crate::server_transport::{ServerTransport, accept_server_transport};
+use crate::server_transport::{ServerTransport, accept_server_transport_with_xhttp_registry};
 use crate::ss_outbound::{
-    ShadowsocksMethod, ShadowsocksTcpStream, derive_classic_subkey, evp_bytes_to_key,
+    ShadowsocksMethod, ShadowsocksTcpStream, evp_bytes_to_key,
 };
 use crate::ss2022::decode_psk;
 use crate::tuic::{
-    TuicPacket, TuicUdpAssocTable, decode_tuic_connect, decode_tuic_packet,
-    derive_tuic_exporter_token, encode_tuic_packet, verify_tuic_auth,
+    TUIC_V5_VERSION, TuicPacket, TuicUdpAssocTable, TuicUdpReassembler, decode_tuic_connect,
+    decode_tuic_packet, derive_tuic_exporter_token, encode_tuic_packet, verify_tuic_auth,
 };
 use crate::wireguard::{
     AmneziaWgConfig, AmneziaWgObfuscator, WG_TYPE_HANDSHAKE_INIT, WG_TYPE_TRANSPORT_DATA,
@@ -39,7 +39,6 @@ pub fn derive_shadowsocks_master_key(method: ShadowsocksMethod, password: &str) 
     if let Some(c2022) = method.as_ss2022() {
         decode_psk(c2022, password)
     } else {
-        let _ = derive_classic_subkey;
         Ok(evp_bytes_to_key(password.as_bytes(), method.key_len()))
     }
 }
@@ -285,7 +284,6 @@ impl Inbound for AnyTlsInbound {
                                     return;
                                 }
                             };
-                            let _ = matched_user;
                             let Ok(frame) = read_anytls_frame(&mut io).await else {
                                 return;
                             };
@@ -306,7 +304,8 @@ impl Inbound for AnyTlsInbound {
                                 frame.stream_id,
                                 AnyTlsPaddingScheme::default(),
                             ));
-                            let meta = SessionMeta::new(Network::Tcp, peer, dest, tag.as_str());
+                            let meta = SessionMeta::new(Network::Tcp, peer, dest, tag.as_str())
+                                .with_user(matched_user);
                             if let Err(err) = handler.handle_tcp(meta, framed, conn_cancel).await {
                                 debug!(tag = %tag, error = %err, "AnyTLS session ended");
                             }
@@ -482,11 +481,17 @@ impl Inbound for Hysteria2Inbound {
                             let Ok(conn) = incoming.await else { return };
                             let peer = conn.remote_address();
 
+                            let authed_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let authed_notify = Arc::new(tokio::sync::Notify::new());
+                            let authed_user: Arc<std::sync::Mutex<Option<String>>> =
+                                Arc::new(std::sync::Mutex::new(None));
+
                             let settings_conn = conn.clone();
+                            let settings_cancel = conn_cancel.clone();
                             tokio::spawn(async move {
                                 if let Ok(mut ctrl) = settings_conn.open_uni().await {
                                     let _ = ctrl.write_all(&encode_h3_settings_stream()).await;
-                                    std::future::pending::<()>().await;
+                                    settings_cancel.cancelled().await;
                                 }
                             });
 
@@ -494,15 +499,20 @@ impl Inbound for Hysteria2Inbound {
                             let udp_handler = Arc::clone(&handler);
                             let udp_tag = tag.clone();
                             let udp_cancel = conn_cancel.child_token();
+                            let udp_authed = Arc::clone(&authed_flag);
+                            let udp_user = Arc::clone(&authed_user);
                             tokio::spawn(async move {
                                 let reassembler = Hy2UdpReassembler::new(256);
-                                let sessions: dashmap::DashMap<u32, tokio::sync::mpsc::Sender<(Vec<u8>, Address)>> =
-                                    dashmap::DashMap::new();
+                                let sessions: Arc<dashmap::DashMap<u32, tokio::sync::mpsc::Sender<(Vec<u8>, Address)>>> =
+                                    Arc::new(dashmap::DashMap::new());
                                 loop {
                                     tokio::select! {
                                         () = udp_cancel.cancelled() => break,
                                         d = udp_conn.read_datagram() => {
                                             let Ok(raw) = d else { break };
+                                            if !udp_authed.load(std::sync::atomic::Ordering::Acquire) {
+                                                continue;
+                                            }
                                             let Ok(frag) = decode_hy2_udp_fragment(&raw) else { continue };
                                             let sid = frag.session_id;
                                             if let Some((addr_str, payload)) = reassembler.push(frag) {
@@ -522,10 +532,20 @@ impl Inbound for Hysteria2Inbound {
                                                         local_addr: peer,
                                                     });
                                                     let h = Arc::clone(&udp_handler);
-                                                    let meta = SessionMeta::new(Network::Udp, peer, dest.clone(), udp_tag.as_str());
+                                                    let mut meta = SessionMeta::new(Network::Udp, peer, dest.clone(), udp_tag.as_str());
+                                                    if let Ok(g) = udp_user.lock()
+                                                        && let Some(ref u) = *g
+                                                    {
+                                                        meta = meta.with_user(u.clone());
+                                                    }
                                                     let sc = udp_cancel.child_token();
+                                                    let sess_map = Arc::clone(&sessions);
+                                                    let utag = udp_tag.clone();
                                                     tokio::spawn(async move {
-                                                        let _ = h.handle_udp(meta, pkt_conn, sc).await;
+                                                        if let Err(err) = h.handle_udp(meta, pkt_conn, sc).await {
+                                                            debug!(tag = %utag, %peer, error = %err, "Hysteria2 UDP session ended");
+                                                        }
+                                                        sess_map.remove(&sid);
                                                     });
                                                     tx
                                                 };
@@ -541,6 +561,10 @@ impl Inbound for Hysteria2Inbound {
                                 let t = tag.clone();
                                 let pws = Arc::clone(&users_ref);
                                 let sc = conn_cancel.child_token();
+                                let bi_authed = Arc::clone(&authed_flag);
+                                let bi_notify = Arc::clone(&authed_notify);
+                                let bi_user = Arc::clone(&authed_user);
+                                let bi_conn = conn.clone();
                                 tokio::spawn(async move {
                                     let mut first = [0_u8; 1];
                                     if recv.read_exact(&mut first).await.is_err() {
@@ -552,24 +576,56 @@ impl Inbound for Hysteria2Inbound {
                                         full.push(first[0]);
                                         full.append(&mut rest);
                                         let extracted_auth = extract_hy2_auth_password(&full);
-                                        let authed = pws.is_empty()
-                                            || pws.iter().any(|entry| {
+                                        let matched_user: Option<String> = if pws.is_empty() {
+                                            Some("anonymous".to_owned())
+                                        } else if let Some(ref offered) = extracted_auth {
+                                            let mut found = None;
+                                            for entry in pws.iter() {
                                                 let p = entry.value();
-                                                !p.is_empty()
-                                                    && (extracted_auth.as_deref() == Some(p.as_str())
-                                                        || full
-                                                            .windows(p.len())
-                                                            .any(|w| w == p.as_bytes()))
-                                            });
+                                                if !p.is_empty()
+                                                    && zurvan_crypto::constant_time_eq(
+                                                        offered.as_bytes(),
+                                                        p.as_bytes(),
+                                                    )
+                                                {
+                                                    found = Some(entry.key().clone());
+                                                }
+                                            }
+                                            found
+                                        } else {
+                                            None
+                                        };
+                                        let authed = matched_user.is_some();
                                         let rx_bps = up_mbps.unwrap_or(0).saturating_mul(125_000);
-                                        let reply_frame = if authed {
+                                        let reply_frame = if let Some(user_name) = matched_user {
+                                            if let Ok(mut g) = bi_user.lock() {
+                                                *g = Some(user_name);
+                                            }
+                                            bi_authed.store(true, std::sync::atomic::Ordering::Release);
+                                            bi_notify.notify_waiters();
                                             encode_hy2_h3_auth_response(233, true, rx_bps)
                                         } else {
                                             encode_hy2_h3_auth_response(404, false, 0)
                                         };
                                         let _ = send.write_all(&reply_frame).await;
                                         let _ = send.finish();
+                                        if !authed {
+                                            bi_conn.close(1_u32.into(), b"hy2 auth failed");
+                                        }
                                         return;
+                                    }
+                                    if !bi_authed.load(std::sync::atomic::Ordering::Acquire) {
+                                        let waited = tokio::time::timeout(
+                                            std::time::Duration::from_secs(3),
+                                            bi_notify.notified(),
+                                        )
+                                        .await;
+                                        if waited.is_err()
+                                            || !bi_authed.load(std::sync::atomic::Ordering::Acquire)
+                                        {
+                                            debug!(tag = %t, %peer, "Hysteria2 TCP stream rejected before auth");
+                                            return;
+                                        }
                                     }
                                     let bi = QuicBiStream::new(send, recv);
                                     let mut prefixed = crate::inbound::PrefixedStream::new(first.to_vec(), bi);
@@ -579,8 +635,15 @@ impl Inbound for Hysteria2Inbound {
                                                 Address::from_domain(addr_str, 443)
                                             });
                                             if write_hy2_tcp_response(&mut prefixed, true, "").await.is_ok() {
-                                                let meta = SessionMeta::new(Network::Tcp, peer, dest, t.as_str());
-                                                let _ = h.handle_tcp(meta, Box::new(prefixed), sc).await;
+                                                let mut meta = SessionMeta::new(Network::Tcp, peer, dest, t.as_str());
+                                                if let Ok(g) = bi_user.lock()
+                                                    && let Some(ref u) = *g
+                                                {
+                                                    meta = meta.with_user(u.clone());
+                                                }
+                                                if let Err(err) = h.handle_tcp(meta, Box::new(prefixed), sc).await {
+                                                    debug!(tag = %t, %peer, error = %err, "Hysteria2 TCP session ended");
+                                                }
                                             }
                                         }
                                         Err(err) => {
@@ -633,18 +696,30 @@ impl zurvan_common::PacketConn for TuicInboundUdpConn {
             let pkt_id = self
                 .next_pkt_id
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let pkt = TuicPacket {
-                assoc_id: self.assoc_id,
-                pkt_id,
-                frag_total: 1,
-                frag_id: 0,
-                address: target.clone(),
-                payload: bytes::Bytes::copy_from_slice(buf),
+            let max_dgram = self.conn.max_datagram_size().unwrap_or(1200);
+            let max_chunk = max_dgram.saturating_sub(64).max(128);
+            let chunks: Vec<&[u8]> = if buf.is_empty() {
+                vec![&[]]
+            } else {
+                buf.chunks(max_chunk).collect()
             };
-            let wire = encode_tuic_packet(&pkt)?;
-            self.conn
-                .send_datagram(wire)
-                .map_err(|e| ZurvanError::Protocol(format!("TUIC inbound UDP send: {e}")))?;
+            let frag_total = u8::try_from(chunks.len()).map_err(|_| {
+                ZurvanError::Protocol("TUIC inbound UDP payload requires >255 fragments".to_owned())
+            })?;
+            for (idx, chunk) in chunks.into_iter().enumerate() {
+                let pkt = TuicPacket {
+                    assoc_id: self.assoc_id,
+                    pkt_id,
+                    frag_total,
+                    frag_id: idx as u8,
+                    address: target.clone(),
+                    payload: bytes::Bytes::copy_from_slice(chunk),
+                };
+                let wire = encode_tuic_packet(&pkt)?;
+                self.conn
+                    .send_datagram(wire)
+                    .map_err(|e| ZurvanError::Protocol(format!("TUIC inbound UDP send: {e}")))?;
+            }
             Ok(buf.len())
         })
     }
@@ -755,10 +830,18 @@ impl Inbound for TuicInbound {
                                 std::time::Duration::from_secs(60),
                             ));
 
+                            let authed_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let authed_notify = Arc::new(tokio::sync::Notify::new());
+                            let authed_user: Arc<std::sync::Mutex<Option<String>>> =
+                                Arc::new(std::sync::Mutex::new(None));
+
                             let auth_conn = conn.clone();
                             let auth_users = Arc::clone(&users);
                             let auth_table = Arc::clone(&assoc_table);
                             let auth_cancel = conn_cancel.child_token();
+                            let uni_authed = Arc::clone(&authed_flag);
+                            let uni_notify = Arc::clone(&authed_notify);
+                            let uni_user = Arc::clone(&authed_user);
                             tokio::spawn(async move {
                                 loop {
                                     tokio::select! {
@@ -766,21 +849,50 @@ impl Inbound for TuicInbound {
                                         uni = auth_conn.accept_uni() => {
                                             let Ok(mut recv) = uni else { break };
                                             let Ok(buf) = recv.read_to_end(128).await else { continue };
+                                            if buf.len() < 2 || buf[0] != TUIC_V5_VERSION {
+                                                auth_conn.close(1u32.into(), b"tuic invalid version");
+                                                break;
+                                            }
                                             let snapshot: Vec<(String, [u8; 16], String)> = auth_users
                                                 .read()
                                                 .map_or_else(|_| Vec::new(), |g| g.clone());
-                                            if buf.len() >= 50 && buf[1] == 0x00 && !snapshot.is_empty() {
-                                                let ok = snapshot.iter().any(|(_, uuid, pw)| {
-                                                    derive_tuic_exporter_token(&auth_conn, uuid, pw.as_bytes())
-                                                        .is_ok_and(|tok| verify_tuic_auth(&buf, uuid, &tok).is_ok())
-                                                });
-                                                if !ok {
-                                                    auth_conn.close(1u32.into(), b"tuic auth failed");
+                                            match buf[1] {
+                                                0x00 => {
+                                                    if buf.len() < 50 {
+                                                        auth_conn.close(1u32.into(), b"tuic malformed auth");
+                                                        break;
+                                                    }
+                                                    let matched = if snapshot.is_empty() {
+                                                        Some("anonymous".to_owned())
+                                                    } else {
+                                                        snapshot.iter().find_map(|(name, uuid, pw)| {
+                                                            derive_tuic_exporter_token(&auth_conn, uuid, pw.as_bytes())
+                                                                .is_ok_and(|tok| verify_tuic_auth(&buf, uuid, &tok).is_ok())
+                                                                .then(|| name.clone())
+                                                        })
+                                                    };
+                                                    if let Some(uname) = matched {
+                                                        if let Ok(mut g) = uni_user.lock() {
+                                                            *g = Some(uname);
+                                                        }
+                                                        uni_authed.store(true, std::sync::atomic::Ordering::Release);
+                                                        uni_notify.notify_waiters();
+                                                    } else {
+                                                        auth_conn.close(1u32.into(), b"tuic auth failed");
+                                                        break;
+                                                    }
+                                                }
+                                                0x03 => {
+                                                    if buf.len() >= 4 {
+                                                        let aid = u16::from_be_bytes([buf[2], buf[3]]);
+                                                        auth_table.dissociate(aid);
+                                                    }
+                                                }
+                                                0x04 => {}
+                                                _ => {
+                                                    auth_conn.close(1u32.into(), b"tuic unknown command");
                                                     break;
                                                 }
-                                            } else if buf.len() >= 4 && buf[1] == 0x03 {
-                                                let aid = u16::from_be_bytes([buf[2], buf[3]]);
-                                                auth_table.dissociate(aid);
                                             }
                                         }
                                     }
@@ -792,17 +904,25 @@ impl Inbound for TuicInbound {
                             let udp_tag = tag.clone();
                             let udp_table = Arc::clone(&assoc_table);
                             let udp_cancel = conn_cancel.child_token();
+                            let udp_authed = Arc::clone(&authed_flag);
+                            let udp_user = Arc::clone(&authed_user);
                             tokio::spawn(async move {
-                                let sessions: dashmap::DashMap<u16, tokio::sync::mpsc::Sender<(Vec<u8>, Address)>> =
-                                    dashmap::DashMap::new();
+                                let reassembler = TuicUdpReassembler::new(256);
+                                let sessions: Arc<dashmap::DashMap<u16, tokio::sync::mpsc::Sender<(Vec<u8>, Address)>>> =
+                                    Arc::new(dashmap::DashMap::new());
                                 loop {
                                     tokio::select! {
                                         () = udp_cancel.cancelled() => break,
                                         d = udp_conn.read_datagram() => {
                                             let Ok(raw) = d else { break };
+                                            if !udp_authed.load(std::sync::atomic::Ordering::Acquire) {
+                                                continue;
+                                            }
                                             let Ok(pkt) = decode_tuic_packet(&raw) else { continue };
-                                            let _ = udp_table.touch(pkt.assoc_id);
-                                            let aid = pkt.assoc_id;
+                                            let Some((aid, addr, payload)) = reassembler.push(pkt) else {
+                                                continue;
+                                            };
+                                            let _ = udp_table.touch(aid);
                                             let tx = if let Some(existing) = sessions.get(&aid) {
                                                 existing.clone()
                                             } else {
@@ -816,14 +936,24 @@ impl Inbound for TuicInbound {
                                                     local_addr: peer,
                                                 });
                                                 let h = Arc::clone(&udp_handler);
-                                                let meta = SessionMeta::new(Network::Udp, peer, pkt.address.clone(), udp_tag.as_str());
+                                                let mut meta = SessionMeta::new(Network::Udp, peer, addr.clone(), udp_tag.as_str());
+                                                if let Ok(g) = udp_user.lock()
+                                                    && let Some(ref u) = *g
+                                                {
+                                                    meta = meta.with_user(u.clone());
+                                                }
                                                 let sc = udp_cancel.child_token();
+                                                let sess_map = Arc::clone(&sessions);
+                                                let utag = udp_tag.clone();
                                                 tokio::spawn(async move {
-                                                    let _ = h.handle_udp(meta, pkt_conn, sc).await;
+                                                    if let Err(err) = h.handle_udp(meta, pkt_conn, sc).await {
+                                                        debug!(tag = %utag, %peer, error = %err, "TUIC UDP session ended");
+                                                    }
+                                                    sess_map.remove(&aid);
                                                 });
                                                 tx
                                             };
-                                            let _ = tx.try_send((pkt.payload.to_vec(), pkt.address));
+                                            let _ = tx.try_send((payload.to_vec(), addr));
                                         }
                                     }
                                 }
@@ -833,7 +963,23 @@ impl Inbound for TuicInbound {
                                 let h = Arc::clone(&handler);
                                 let t = tag.clone();
                                 let sc = conn_cancel.child_token();
+                                let bi_authed = Arc::clone(&authed_flag);
+                                let bi_notify = Arc::clone(&authed_notify);
+                                let bi_user = Arc::clone(&authed_user);
                                 tokio::spawn(async move {
+                                    if !bi_authed.load(std::sync::atomic::Ordering::Acquire) {
+                                        let waited = tokio::time::timeout(
+                                            std::time::Duration::from_secs(3),
+                                            bi_notify.notified(),
+                                        )
+                                        .await;
+                                        if waited.is_err()
+                                            || !bi_authed.load(std::sync::atomic::Ordering::Acquire)
+                                        {
+                                            debug!(tag = %t, %peer, "TUIC TCP stream rejected before auth");
+                                            return;
+                                        }
+                                    }
                                     let mut hdr = vec![0_u8; 512];
                                     let Ok(Some(n)) = recv.read(&mut hdr).await else { return };
                                     if let Ok((dest, consumed)) = decode_tuic_connect(&hdr[..n]) {
@@ -846,8 +992,15 @@ impl Inbound for TuicInbound {
                                         } else {
                                             Box::new(bi)
                                         };
-                                        let meta = SessionMeta::new(Network::Tcp, peer, dest, t.as_str());
-                                        let _ = h.handle_tcp(meta, stream, sc).await;
+                                        let mut meta = SessionMeta::new(Network::Tcp, peer, dest, t.as_str());
+                                        if let Ok(g) = bi_user.lock()
+                                            && let Some(ref u) = *g
+                                        {
+                                            meta = meta.with_user(u.clone());
+                                        }
+                                        if let Err(err) = h.handle_tcp(meta, stream, sc).await {
+                                            debug!(tag = %t, %peer, error = %err, "TUIC TCP session ended");
+                                        }
                                     }
                                 });
                             }
@@ -930,6 +1083,8 @@ impl Inbound for VmessInbound {
                 transport = ?self.transport,
                 "VMess AEAD inbound listening"
             );
+            let xhttp_registry =
+                zurvan_transport::XhttpSessionRegistry::new(zurvan_transport::XhttpConfig::default());
             loop {
                 tokio::select! {
                     biased;
@@ -948,6 +1103,7 @@ impl Inbound for VmessInbound {
                         let users_ref = Arc::clone(&self.users);
                         let tag = self.tag.clone();
                         let handler = Arc::clone(&self.handler);
+                        let xhttp_reg = Arc::clone(&xhttp_registry);
                         let conn_cancel = cancel.child_token();
                         tokio::spawn(async move {
                             let stream: BoxedStream = if let Some(tls_srv) = tls {
@@ -961,7 +1117,13 @@ impl Inbound for VmessInbound {
                             } else {
                                 Box::new(tcp)
                             };
-                            let Ok(stream) = accept_server_transport(stream, &transport).await else {
+                            let Ok(stream) = accept_server_transport_with_xhttp_registry(
+                                stream,
+                                &transport,
+                                Some(xhttp_reg),
+                            )
+                            .await
+                            else {
                                 return;
                             };
                             let snapshot: Vec<(String, [u8; 16])> =
@@ -969,27 +1131,46 @@ impl Inbound for VmessInbound {
                             let uuids: Vec<[u8; 16]> = snapshot.iter().map(|(_, u)| *u).collect();
                             match crate::vmess::accept_vmess_aead(stream, &uuids).await {
                                 Ok(accepted) => {
-                                    let net = if accepted.is_udp {
-                                        Network::Udp
-                                    } else {
-                                        Network::Tcp
-                                    };
-                                    let mut meta = SessionMeta::new(
-                                        net,
-                                        peer,
-                                        accepted.destination,
-                                        tag.as_str(),
-                                    );
                                     let uname = snapshot
                                         .get(accepted.user_idx)
                                         .map_or_else(
                                             || format!("vmess-user-{}", accepted.user_idx),
                                             |(n, _)| n.clone(),
                                         );
-                                    meta.user_id = Some(uname.into());
-                                    let _ = handler
-                                        .handle_tcp(meta, Box::new(accepted.stream), conn_cancel)
-                                        .await;
+                                    if accepted.is_udp {
+                                        let dest = accepted.destination;
+                                        let meta = SessionMeta::new(
+                                            Network::Udp,
+                                            peer,
+                                            dest.clone(),
+                                            tag.as_str(),
+                                        )
+                                        .with_user(uname);
+                                        let pkt_conn = Box::new(crate::vmess::VmessPacketConn::new(
+                                            Box::new(accepted.stream),
+                                            dest,
+                                        ));
+                                        if let Err(err) = handler
+                                            .handle_udp(meta, pkt_conn, conn_cancel)
+                                            .await
+                                        {
+                                            debug!(tag = %tag, %peer, error = %err, "VMess UDP session ended");
+                                        }
+                                    } else {
+                                        let meta = SessionMeta::new(
+                                            Network::Tcp,
+                                            peer,
+                                            accepted.destination,
+                                            tag.as_str(),
+                                        )
+                                        .with_user(uname);
+                                        if let Err(err) = handler
+                                            .handle_tcp(meta, Box::new(accepted.stream), conn_cancel)
+                                            .await
+                                        {
+                                            debug!(tag = %tag, %peer, error = %err, "VMess TCP session ended");
+                                        }
+                                    }
                                 }
                                 Err(err) => {
                                     debug!(tag = %tag, %peer, error = %err, "VMess AEAD accept failed");
@@ -1041,7 +1222,16 @@ impl zurvan_common::PacketConn for WgInboundUdpConn {
         Box::pin(async move {
             let src_ip = match target.host {
                 zurvan_common::Host::Ip(std::net::IpAddr::V4(v4)) => v4,
-                _ => std::net::Ipv4Addr::new(10, 0, 0, 1),
+                zurvan_common::Host::Ip(std::net::IpAddr::V6(_)) => {
+                    return Err(ZurvanError::Protocol(
+                        "WireGuard inbound UDP IPv6 reply over IPv4 flow is unsupported".into(),
+                    ));
+                }
+                zurvan_common::Host::Domain(_) => {
+                    return Err(ZurvanError::InvalidAddress(
+                        "WireGuard inbound UDP reply requires IP source address".into(),
+                    ));
+                }
             };
             let ip_pkt = crate::wireguard::build_ipv4_udp_packet_pub(
                 src_ip,
@@ -1156,9 +1346,10 @@ impl Inbound for WireGuardInbound {
             let obfs = self
                 .amnezia
                 .and_then(|awg| AmneziaWgObfuscator::new(awg).ok());
-            let sessions: dashmap::DashMap<u32, Arc<WgTransportSession>> = dashmap::DashMap::new();
-            let udp_flows: dashmap::DashMap<(SocketAddr, u16), UdpFlowTx> =
+            let sessions: dashmap::DashMap<u32, (Option<String>, Arc<WgTransportSession>)> =
                 dashmap::DashMap::new();
+            let udp_flows: Arc<dashmap::DashMap<(SocketAddr, u16), UdpFlowTx>> =
+                Arc::new(dashmap::DashMap::new());
             let next_idx = std::sync::atomic::AtomicU32::new(1);
             let mut buf = vec![0_u8; 65_535];
             loop {
@@ -1181,20 +1372,31 @@ impl Inbound for WireGuardInbound {
                         if pkt_type == WG_TYPE_HANDSHAKE_INIT
                             && let Some(ref resp_handler) = responder
                         {
+                            let peer_snapshot: Vec<(String, [u8; 32])> =
+                                self.peers.read().map_or_else(|_| Vec::new(), |g| g.clone());
+                            let allow_keys: Vec<[u8; 32]> =
+                                peer_snapshot.iter().map(|(_, k)| *k).collect();
+                            let allow_ref = (!allow_keys.is_empty()).then_some(allow_keys.as_slice());
                             let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if let Ok((resp_raw, sess)) = resp_handler.handle_initiation(&raw, idx) {
+                            if let Ok((resp_raw, sess, peer_pub)) =
+                                resp_handler.handle_initiation_with_peer(&raw, idx, allow_ref)
+                            {
+                                let peer_name = peer_snapshot
+                                    .iter()
+                                    .find(|(_, k)| zurvan_crypto::constant_time_eq(k, &peer_pub))
+                                    .map(|(n, _)| n.clone());
                                 let wire = if let Some(o) = obfs {
                                     o.obfuscate_outbound(&resp_raw).unwrap_or_else(|_| resp_raw.to_vec())
                                 } else {
                                     resp_raw.to_vec()
                                 };
                                 let _ = sock.send_to(&wire, peer).await;
-                                sessions.insert(idx, Arc::new(sess));
+                                sessions.insert(idx, (peer_name, Arc::new(sess)));
                             }
                         } else if pkt_type == WG_TYPE_TRANSPORT_DATA && raw.len() >= 8 {
                             let recv_idx = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
                             if let Some(sess_ref) = sessions.get(&recv_idx) {
-                                let sess = Arc::clone(sess_ref.value());
+                                let (peer_name, sess) = (sess_ref.value().0.clone(), Arc::clone(&sess_ref.value().1));
                                 if let Ok(plain) = sess.decrypt_transport_packet(pkt)
                                     && let Some((src_ip, src_port, dst_ip, dst_port, payload)) =
                                         crate::wireguard::parse_ipv4_udp_packet_pub(&plain)
@@ -1215,10 +1417,18 @@ impl Inbound for WireGuardInbound {
                                             rx: tokio::sync::Mutex::new(rx),
                                         });
                                         let h = Arc::clone(&self.handler);
-                                        let meta = SessionMeta::new(Network::Udp, peer, dest.clone(), self.tag.as_str());
+                                        let mut meta = SessionMeta::new(Network::Udp, peer, dest.clone(), self.tag.as_str());
+                                        if let Some(uname) = peer_name {
+                                            meta = meta.with_user(uname);
+                                        }
                                         let sc = cancel.child_token();
+                                        let flows_map = Arc::clone(&udp_flows);
+                                        let wtag = self.tag.clone();
                                         tokio::spawn(async move {
-                                            let _ = h.handle_udp(meta, pkt_conn, sc).await;
+                                            if let Err(err) = h.handle_udp(meta, pkt_conn, sc).await {
+                                                debug!(tag = %wtag, %peer, error = %err, "WireGuard UDP session ended");
+                                            }
+                                            flows_map.remove(&key);
                                         });
                                         tx
                                     };

@@ -28,6 +28,7 @@ mod tests {
 
     use futures_util::StreamExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_util::sync::CancellationToken;
     use zurvan_common::{ConnectionTracker, TrackerConfig};
 
@@ -98,7 +99,13 @@ mod tests {
         assert!(prom.contains("zurvan_handshake_duration_ms_bucket{le=\"25\"} 1"));
 
         let ws_url = format!("ws://{addr}/ws/traffic");
-        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        assert!(tokio_tungstenite::connect_async(&ws_url).await.is_err());
+
+        let mut ws_req = ws_url.into_client_request().unwrap();
+        ws_req
+            .headers_mut()
+            .insert("Authorization", "Bearer secret-token".parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
         let frame = ws.next().await.unwrap().unwrap();
         assert!(frame.to_text().unwrap().contains("\"up\""));
 

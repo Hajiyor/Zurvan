@@ -37,6 +37,39 @@ const ITEM_NETWORK_IS_EXPENSIVE: u8 = 19;
 const ITEM_NETWORK_IS_CONSTRAINED: u8 = 20;
 const ITEM_FINAL: u8 = 0xFF;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SrsRuleData {
+    pub exact_domains: Vec<String>,
+    pub suffix_domains: Vec<String>,
+    pub keywords: Vec<String>,
+    pub domain_regexes: Vec<String>,
+    pub ip_cidrs: Vec<IpNet>,
+    pub source_ip_cidrs: Vec<IpNet>,
+    pub ports: Vec<u16>,
+    pub source_ports: Vec<u16>,
+    pub port_ranges: Vec<String>,
+    pub source_port_ranges: Vec<String>,
+    pub networks: Vec<String>,
+    pub process_names: Vec<String>,
+    pub process_paths: Vec<String>,
+    pub wifi_ssids: Vec<String>,
+    pub wifi_bssids: Vec<String>,
+    pub invert: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SrsLogicalRule {
+    pub mode_and: bool,
+    pub invert: bool,
+    pub rules: Vec<SrsRuleEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SrsRuleEntry {
+    Default(Box<SrsRuleData>),
+    Logical(SrsLogicalRule),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SrsDecoded {
     pub version: u8,
@@ -44,6 +77,16 @@ pub struct SrsDecoded {
     pub domain_regexes: Vec<String>,
     pub ports: Vec<u16>,
     pub process_names: Vec<String>,
+    pub source_ip_cidrs: Vec<IpNet>,
+    pub source_ports: Vec<u16>,
+    pub port_ranges: Vec<String>,
+    pub source_port_ranges: Vec<String>,
+    pub networks: Vec<String>,
+    pub process_paths: Vec<String>,
+    pub wifi_ssids: Vec<String>,
+    pub wifi_bssids: Vec<String>,
+    pub inverted_rules: Vec<SrsRuleData>,
+    pub logical_rules: Vec<SrsLogicalRule>,
 }
 
 struct Cursor<'a> {
@@ -126,7 +169,7 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn read_ip_set(cur: &mut Cursor<'_>, compiler: Option<&mut RuleSetCompiler>) -> Result<()> {
+fn read_ip_set_into(cur: &mut Cursor<'_>, out: &mut Vec<IpNet>) -> Result<()> {
     let ver = cur.read_u8()?;
     if ver != 1 {
         return Err(ZurvanError::Protocol(format!(
@@ -134,7 +177,6 @@ fn read_ip_set(cur: &mut Cursor<'_>, compiler: Option<&mut RuleSetCompiler>) -> 
         )));
     }
     let count = cur.read_u64_be()?;
-    let mut comp = compiler;
     for _ in 0..count {
         let from_len = usize::try_from(cur.read_uvarint()?)
             .map_err(|_| ZurvanError::Protocol("SRS ip from len overflow".into()))?;
@@ -142,50 +184,37 @@ fn read_ip_set(cur: &mut Cursor<'_>, compiler: Option<&mut RuleSetCompiler>) -> 
         let to_len = usize::try_from(cur.read_uvarint()?)
             .map_err(|_| ZurvanError::Protocol("SRS ip to len overflow".into()))?;
         let to_bytes = cur.read_exact(to_len)?;
-        if let Some(c) = comp.as_deref_mut() {
-            match (from_bytes.len(), to_bytes.len()) {
-                (4, 4) => {
-                    let lo = u32::from_be_bytes([
-                        from_bytes[0],
-                        from_bytes[1],
-                        from_bytes[2],
-                        from_bytes[3],
-                    ]);
-                    let hi = u32::from_be_bytes([
-                        to_bytes[0],
-                        to_bytes[1],
-                        to_bytes[2],
-                        to_bytes[3],
-                    ]);
-                    add_v4_range_as_cidrs(c, lo, hi);
-                }
-                (16, 16) => {
-                    let mut a = [0_u8; 16];
-                    let mut b = [0_u8; 16];
-                    a.copy_from_slice(from_bytes);
-                    b.copy_from_slice(to_bytes);
-                    let lo = u128::from_be_bytes(a);
-                    let hi = u128::from_be_bytes(b);
-                    if lo == hi {
-                        if let Ok(net) = IpNet::new(IpAddr::V6(Ipv6Addr::from(lo)), 128) {
-                            c.add_cidr(net);
-                        }
-                    } else {
-                        let diff = lo ^ hi;
-                        let prefix = diff.leading_zeros() as u8;
-                        if let Ok(net) = IpNet::new(IpAddr::V6(Ipv6Addr::from(lo)), prefix) {
-                            c.add_cidr(net);
-                        }
-                    }
-                }
-                _ => {}
+        match (from_bytes.len(), to_bytes.len()) {
+            (4, 4) => {
+                let lo = u32::from_be_bytes([
+                    from_bytes[0],
+                    from_bytes[1],
+                    from_bytes[2],
+                    from_bytes[3],
+                ]);
+                let hi =
+                    u32::from_be_bytes([to_bytes[0], to_bytes[1], to_bytes[2], to_bytes[3]]);
+                push_v4_range_as_cidrs(out, lo, hi);
             }
+            (16, 16) => {
+                let mut a = [0_u8; 16];
+                let mut b = [0_u8; 16];
+                a.copy_from_slice(from_bytes);
+                b.copy_from_slice(to_bytes);
+                let lo = u128::from_be_bytes(a);
+                let hi = u128::from_be_bytes(b);
+                push_v6_range_as_cidrs(out, lo, hi);
+            }
+            _ => {}
         }
     }
     Ok(())
 }
 
-fn add_v4_range_as_cidrs(compiler: &mut RuleSetCompiler, mut start: u32, end: u32) {
+fn push_v4_range_as_cidrs(out: &mut Vec<IpNet>, mut start: u32, end: u32) {
+    if start > end {
+        return;
+    }
     while start <= end {
         let tz = if start == 0 { 32 } else { start.trailing_zeros() };
         let mut max_size = 1_u64 << tz;
@@ -195,7 +224,7 @@ fn add_v4_range_as_cidrs(compiler: &mut RuleSetCompiler, mut start: u32, end: u3
         }
         let prefix = 32 - max_size.trailing_zeros() as u8;
         if let Ok(net) = IpNet::new(IpAddr::V4(Ipv4Addr::from(start)), prefix) {
-            compiler.add_cidr(net);
+            out.push(net);
         }
         let next = u64::from(start) + max_size;
         if next > u64::from(u32::MAX) {
@@ -205,36 +234,136 @@ fn add_v4_range_as_cidrs(compiler: &mut RuleSetCompiler, mut start: u32, end: u3
     }
 }
 
-fn read_domain_item(cur: &mut Cursor<'_>, compiler: &mut RuleSetCompiler) -> Result<()> {
+fn push_v6_range_as_cidrs(out: &mut Vec<IpNet>, mut start: u128, end: u128) {
+    if start > end {
+        return;
+    }
+    loop {
+        let tz = if start == 0 { 128 } else { start.trailing_zeros() };
+        let rem_minus_one = end - start;
+        let max_pow = if rem_minus_one == u128::MAX {
+            128
+        } else {
+            (rem_minus_one + 1).ilog2()
+        };
+        let step_bits = tz.min(max_pow);
+        let prefix = (128 - step_bits) as u8;
+        if let Ok(net) = IpNet::new(IpAddr::V6(Ipv6Addr::from(start)), prefix) {
+            out.push(net);
+        }
+        if step_bits == 128 {
+            break;
+        }
+        let block_minus_one = (1_u128 << step_bits) - 1;
+        let last = start | block_minus_one;
+        if last >= end || last == u128::MAX {
+            break;
+        }
+        start = last + 1;
+    }
+}
+
+fn bitvec_get(words: &[u64], bit_idx: usize) -> bool {
+    let word = bit_idx / 64;
+    let offset = bit_idx % 64;
+    words
+        .get(word)
+        .is_some_and(|w| ((w >> offset) & 1) != 0)
+}
+
+fn read_u64_le_vec(cur: &mut Cursor<'_>, count: usize) -> Result<Vec<u64>> {
+    let byte_len = count
+        .checked_mul(8)
+        .ok_or_else(|| ZurvanError::Protocol("SRS bitvector length overflow".into()))?;
+    let bytes = cur.read_exact(byte_len)?;
+    let mut words = Vec::with_capacity(count);
+    for chunk in bytes.as_chunks::<8>().0 {
+        words.push(u64::from_le_bytes(*chunk));
+    }
+    Ok(words)
+}
+
+fn push_domain_token(raw: &str, exact: &mut Vec<String>, suffix: &mut Vec<String>) {
+    if raw.is_empty() {
+        return;
+    }
+    if let Some(sfx) = raw.strip_prefix('.') {
+        suffix.push(sfx.to_owned());
+    } else {
+        exact.push(raw.to_owned());
+    }
+}
+
+fn read_domain_item(cur: &mut Cursor<'_>, rule: &mut SrsRuleData) -> Result<()> {
     let ver = cur.read_u8()?;
     if ver == 0 {
         let list = cur.read_string_list()?;
         for d in list {
-            if let Some(sfx) = d.strip_prefix('.') {
-                compiler.add_suffix_domain(sfx);
-            } else {
-                compiler.add_exact_domain(&d);
-            }
+            push_domain_token(&d, &mut rule.exact_domains, &mut rule.suffix_domains);
         }
         return Ok(());
     }
     if ver == 1 {
         let leaves_len = usize::try_from(cur.read_uvarint()?)
             .map_err(|_| ZurvanError::Protocol("SRS domain leaves overflow".into()))?;
-        let _leaves = cur.read_exact(leaves_len * 8)?;
+        let leaves = read_u64_le_vec(cur, leaves_len)?;
         let label_bit_len = usize::try_from(cur.read_uvarint()?)
             .map_err(|_| ZurvanError::Protocol("SRS domain bitlen overflow".into()))?;
-        let _label_bits = cur.read_exact(label_bit_len * 8)?;
+        let label_bits = read_u64_le_vec(cur, label_bit_len)?;
         let labels_len = usize::try_from(cur.read_uvarint()?)
             .map_err(|_| ZurvanError::Protocol("SRS domain labels overflow".into()))?;
         let labels = cur.read_exact(labels_len)?;
-        if let Ok(text) = std::str::from_utf8(labels) {
-            for part in text.split('\0').filter(|s| !s.is_empty()) {
-                if let Some(sfx) = part.strip_prefix('.') {
-                    compiler.add_suffix_domain(sfx);
-                } else {
-                    compiler.add_exact_domain(part);
+
+        if leaves.is_empty() && label_bits.is_empty() && labels.is_empty() {
+            return Ok(());
+        }
+
+        let max_bits = label_bits.len() * 64;
+        let max_leaves = leaves.len() * 64;
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(Vec::<u8>::new());
+
+        let mut bm_idx = 0_usize;
+        let mut label_idx = 0_usize;
+        let mut next_node_id = 1_usize;
+
+        while let Some(prefix) = queue.pop_front() {
+            while bm_idx < max_bits && !bitvec_get(&label_bits, bm_idx) {
+                let Some(&byte) = labels.get(label_idx) else {
+                    break;
+                };
+                label_idx += 1;
+                bm_idx += 1;
+                let mut child = Vec::with_capacity(prefix.len() + 1);
+                child.extend_from_slice(&prefix);
+                child.push(byte);
+                let child_id = next_node_id;
+                next_node_id += 1;
+                if child_id < max_leaves && bitvec_get(&leaves, child_id) {
+                    let mut rev = child.clone();
+                    rev.reverse();
+                    if let Ok(decoded) = std::str::from_utf8(&rev) {
+                        if let Some(sfx) = decoded.strip_prefix('\x01') {
+                            if !sfx.is_empty() {
+                                rule.suffix_domains.push(sfx.trim_start_matches('.').to_owned());
+                            }
+                        } else if let Some(sfx) = decoded.strip_prefix('.') {
+                            if !sfx.is_empty() {
+                                rule.suffix_domains.push(sfx.to_owned());
+                            }
+                        } else if !decoded.is_empty() {
+                            rule.exact_domains.push(decoded.to_owned());
+                        }
+                    }
                 }
+                queue.push_back(child);
+            }
+            if bm_idx >= max_bits {
+                break;
+            }
+            bm_idx += 1;
+            if label_idx >= labels.len() && queue.is_empty() {
+                break;
             }
         }
         return Ok(());
@@ -244,85 +373,163 @@ fn read_domain_item(cur: &mut Cursor<'_>, compiler: &mut RuleSetCompiler) -> Res
     )))
 }
 
-fn read_rule(
-    cur: &mut Cursor<'_>,
-    compiler: &mut RuleSetCompiler,
-    decoded: &mut SrsDecoded,
-) -> Result<()> {
+fn read_rule_entry(cur: &mut Cursor<'_>) -> Result<SrsRuleEntry> {
     let rule_type = cur.read_u8()?;
     match rule_type {
-        0 => loop {
-            let item = cur.read_u8()?;
-            match item {
-                ITEM_FINAL => {
-                    let _invert = cur.read_u8()?;
-                    return Ok(());
-                }
-                ITEM_QUERY_TYPE | ITEM_SOURCE_PORT => {
-                    let count = usize::try_from(cur.read_uvarint()?)
-                        .map_err(|_| ZurvanError::Protocol("SRS u16 list overflow".into()))?;
-                    for _ in 0..count {
-                        let _ = cur.read_u16_be()?;
+        0 => {
+            let mut rule = SrsRuleData::default();
+            loop {
+                let item = cur.read_u8()?;
+                match item {
+                    ITEM_FINAL => {
+                        rule.invert = cur.read_u8()? != 0;
+                        return Ok(SrsRuleEntry::Default(Box::new(rule)));
                     }
-                }
-                ITEM_PORT => {
-                    let count = usize::try_from(cur.read_uvarint()?)
-                        .map_err(|_| ZurvanError::Protocol("SRS port count overflow".into()))?;
-                    for _ in 0..count {
-                        decoded.ports.push(cur.read_u16_be()?);
+                    ITEM_QUERY_TYPE => {
+                        let count = usize::try_from(cur.read_uvarint()?)
+                            .map_err(|_| ZurvanError::Protocol("SRS u16 list overflow".into()))?;
+                        for _ in 0..count {
+                            let _ = cur.read_u16_be()?;
+                        }
                     }
-                }
-                ITEM_DOMAIN => read_domain_item(cur, compiler)?,
-                ITEM_DOMAIN_KEYWORD => {
-                    for kw in cur.read_string_list()? {
-                        compiler.add_keyword(&kw);
+                    ITEM_SOURCE_PORT => {
+                        let count = usize::try_from(cur.read_uvarint()?)
+                            .map_err(|_| ZurvanError::Protocol("SRS source port overflow".into()))?;
+                        for _ in 0..count {
+                            rule.source_ports.push(cur.read_u16_be()?);
+                        }
                     }
-                }
-                ITEM_DOMAIN_REGEX => {
-                    decoded.domain_regexes.extend(cur.read_string_list()?);
-                }
-                ITEM_IP_CIDR => read_ip_set(cur, Some(compiler))?,
-                ITEM_SOURCE_IP_CIDR => read_ip_set(cur, None)?,
-                ITEM_PROCESS_NAME => {
-                    decoded.process_names.extend(cur.read_string_list()?);
-                }
-                ITEM_NETWORK
-                | ITEM_SOURCE_PORT_RANGE
-                | ITEM_PORT_RANGE
-                | ITEM_PROCESS_PATH
-                | ITEM_PACKAGE_NAME
-                | ITEM_WIFI_SSID
-                | ITEM_WIFI_BSSID
-                | ITEM_ADGUARD_DOMAIN
-                | ITEM_PROCESS_PATH_REGEX => {
-                    let _ = cur.read_string_list()?;
-                }
-                ITEM_NETWORK_TYPE => {
-                    let count = usize::try_from(cur.read_uvarint()?)
-                        .map_err(|_| ZurvanError::Protocol("SRS net type overflow".into()))?;
-                    let _ = cur.read_exact(count)?;
-                }
-                ITEM_NETWORK_IS_EXPENSIVE | ITEM_NETWORK_IS_CONSTRAINED => {}
-                other => {
-                    return Err(ZurvanError::Protocol(format!(
-                        "unknown SRS rule item tag: {other}"
-                    )));
+                    ITEM_PORT => {
+                        let count = usize::try_from(cur.read_uvarint()?)
+                            .map_err(|_| ZurvanError::Protocol("SRS port count overflow".into()))?;
+                        for _ in 0..count {
+                            rule.ports.push(cur.read_u16_be()?);
+                        }
+                    }
+                    ITEM_DOMAIN => read_domain_item(cur, &mut rule)?,
+                    ITEM_DOMAIN_KEYWORD => {
+                        rule.keywords.extend(cur.read_string_list()?);
+                    }
+                    ITEM_DOMAIN_REGEX => {
+                        rule.domain_regexes.extend(cur.read_string_list()?);
+                    }
+                    ITEM_IP_CIDR => read_ip_set_into(cur, &mut rule.ip_cidrs)?,
+                    ITEM_SOURCE_IP_CIDR => read_ip_set_into(cur, &mut rule.source_ip_cidrs)?,
+                    ITEM_PROCESS_NAME => {
+                        rule.process_names.extend(cur.read_string_list()?);
+                    }
+                    ITEM_PROCESS_PATH => {
+                        rule.process_paths.extend(cur.read_string_list()?);
+                    }
+                    ITEM_NETWORK => {
+                        rule.networks.extend(cur.read_string_list()?);
+                    }
+                    ITEM_PORT_RANGE => {
+                        rule.port_ranges.extend(cur.read_string_list()?);
+                    }
+                    ITEM_SOURCE_PORT_RANGE => {
+                        rule.source_port_ranges.extend(cur.read_string_list()?);
+                    }
+                    ITEM_WIFI_SSID => {
+                        rule.wifi_ssids.extend(cur.read_string_list()?);
+                    }
+                    ITEM_WIFI_BSSID => {
+                        rule.wifi_bssids.extend(cur.read_string_list()?);
+                    }
+                    ITEM_PACKAGE_NAME | ITEM_ADGUARD_DOMAIN | ITEM_PROCESS_PATH_REGEX => {
+                        let _ = cur.read_string_list()?;
+                    }
+                    ITEM_NETWORK_TYPE => {
+                        let count = usize::try_from(cur.read_uvarint()?)
+                            .map_err(|_| ZurvanError::Protocol("SRS net type overflow".into()))?;
+                        let _ = cur.read_exact(count)?;
+                    }
+                    ITEM_NETWORK_IS_EXPENSIVE | ITEM_NETWORK_IS_CONSTRAINED => {}
+                    other => {
+                        return Err(ZurvanError::Protocol(format!(
+                            "unknown SRS rule item tag: {other}"
+                        )));
+                    }
                 }
             }
-        },
+        }
         1 => {
-            let _mode = cur.read_u8()?;
+            let mode = cur.read_u8()?;
             let count = usize::try_from(cur.read_uvarint()?)
                 .map_err(|_| ZurvanError::Protocol("SRS logical subrule overflow".into()))?;
+            let mut sub_rules = Vec::with_capacity(count.min(256));
             for _ in 0..count {
-                read_rule(cur, compiler, decoded)?;
+                sub_rules.push(read_rule_entry(cur)?);
             }
-            let _invert = cur.read_u8()?;
-            Ok(())
+            let invert = cur.read_u8()? != 0;
+            Ok(SrsRuleEntry::Logical(SrsLogicalRule {
+                mode_and: mode == 0,
+                invert,
+                rules: sub_rules,
+            }))
         }
         other => Err(ZurvanError::Protocol(format!(
             "unknown SRS rule type: {other}"
         ))),
+    }
+}
+
+fn apply_rule_entry(
+    entry: SrsRuleEntry,
+    compiler: &mut RuleSetCompiler,
+    decoded: &mut SrsDecoded,
+) {
+    match entry {
+        SrsRuleEntry::Default(rule) => {
+            let rule = *rule;
+            if rule.invert {
+                tracing::warn!("preserving inverted SRS rule separately instead of flattening");
+                decoded.inverted_rules.push(rule);
+                return;
+            }
+            for d in rule.exact_domains {
+                compiler.add_exact_domain(&d);
+            }
+            for s in rule.suffix_domains {
+                compiler.add_suffix_domain(&s);
+            }
+            for kw in rule.keywords {
+                compiler.add_keyword(&kw);
+            }
+            for re in rule.domain_regexes {
+                compiler.add_domain_regex(&re);
+                decoded.domain_regexes.push(re);
+            }
+            for net in rule.ip_cidrs {
+                compiler.add_cidr(net);
+            }
+            for p in rule.ports {
+                compiler.add_port(p);
+                decoded.ports.push(p);
+            }
+            for pn in rule.process_names {
+                compiler.add_process_name(&pn);
+                decoded.process_names.push(pn);
+            }
+            decoded.source_ip_cidrs.extend(rule.source_ip_cidrs);
+            decoded.source_ports.extend(rule.source_ports);
+            decoded.port_ranges.extend(rule.port_ranges);
+            decoded.source_port_ranges.extend(rule.source_port_ranges);
+            decoded.networks.extend(rule.networks);
+            decoded.process_paths.extend(rule.process_paths);
+            decoded.wifi_ssids.extend(rule.wifi_ssids);
+            decoded.wifi_bssids.extend(rule.wifi_bssids);
+        }
+        SrsRuleEntry::Logical(logical) => {
+            if logical.invert || logical.mode_and {
+                tracing::warn!("preserving logical AND/inverted SRS rule separately instead of flattening");
+                decoded.logical_rules.push(logical);
+            } else {
+                for sub in logical.rules {
+                    apply_rule_entry(sub, compiler, decoded);
+                }
+            }
+        }
     }
 }
 
@@ -354,7 +561,8 @@ pub fn decode_srs(raw: &[u8]) -> Result<SrsDecoded> {
         ..SrsDecoded::default()
     };
     for _ in 0..rule_count {
-        read_rule(&mut cur, &mut compiler, &mut decoded)?;
+        let entry = read_rule_entry(&mut cur)?;
+        apply_rule_entry(entry, &mut compiler, &mut decoded);
     }
     decoded.data = compiler.finish();
     Ok(decoded)
@@ -404,6 +612,27 @@ pub fn encode_srs(data: &RuleSetData, version: u8) -> Result<Vec<u8>> {
         write_uvarint(&mut body, data.keywords.len() as u64);
         for k in &data.keywords {
             write_string(&mut body, k);
+        }
+    }
+    if !data.domain_regexes.is_empty() {
+        body.push(ITEM_DOMAIN_REGEX);
+        write_uvarint(&mut body, data.domain_regexes.len() as u64);
+        for re in &data.domain_regexes {
+            write_string(&mut body, re);
+        }
+    }
+    if !data.ports.is_empty() {
+        body.push(ITEM_PORT);
+        write_uvarint(&mut body, data.ports.len() as u64);
+        for &p in &data.ports {
+            body.extend_from_slice(&p.to_be_bytes());
+        }
+    }
+    if !data.process_names.is_empty() {
+        body.push(ITEM_PROCESS_NAME);
+        write_uvarint(&mut body, data.process_names.len() as u64);
+        for pn in &data.process_names {
+            write_string(&mut body, pn);
         }
     }
     let ip_count = data.v4_ranges.len() + data.v6_ranges.len();

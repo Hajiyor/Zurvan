@@ -426,7 +426,7 @@ fn poly1305_mac(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
     h3 = (h3 & nmask) | (g3 & mask);
     h4 = (h4 & nmask) | (g4 & mask);
 
-    let mut f0 = ((h0 | (h1 << 26)) & 0xffff_ffff) + u64::from(load_u32_le(&key[16..20]));
+    let f0 = ((h0 | (h1 << 26)) & 0xffff_ffff) + u64::from(load_u32_le(&key[16..20]));
     let mut f1 = (((h1 >> 6) | (h2 << 20)) & 0xffff_ffff) + u64::from(load_u32_le(&key[20..24]));
     let mut f2 = (((h2 >> 12) | (h3 << 14)) & 0xffff_ffff) + u64::from(load_u32_le(&key[24..28]));
     let mut f3 = (((h3 >> 18) | (h4 << 8)) & 0xffff_ffff) + u64::from(load_u32_le(&key[28..32]));
@@ -440,7 +440,6 @@ fn poly1305_mac(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
     tag[4..8].copy_from_slice(&(f1 as u32).to_le_bytes());
     tag[8..12].copy_from_slice(&(f2 as u32).to_le_bytes());
     tag[12..16].copy_from_slice(&(f3 as u32).to_le_bytes());
-    let _ = &mut f0;
     tag
 }
 
@@ -959,6 +958,28 @@ impl DerpServer {
                 return Err(ZurvanError::Protocol("DERP upgrade request too large".into()));
             }
         };
+        let req_head = String::from_utf8_lossy(&head[..header_end]);
+        let mut req_lines = req_head.lines();
+        let first_line = req_lines.next().unwrap_or_default();
+        let mut parts = first_line.split_whitespace();
+        let req_method = parts.next().unwrap_or_default();
+        let req_path = parts.next().unwrap_or_default();
+        let has_upgrade_derp = req_lines.any(|line| {
+            line.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("upgrade") && v.trim().eq_ignore_ascii_case("DERP")
+            })
+        });
+        if !req_method.eq_ignore_ascii_case("GET")
+            || req_path.split('?').next().unwrap_or_default() != "/derp"
+            || !has_upgrade_derp
+        {
+            let _ = stream
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            return Err(ZurvanError::Protocol(
+                "invalid DERP upgrade request (expected GET /derp with Upgrade: DERP)".into(),
+            ));
+        }
         stream
             .write_all(
                 b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n",
@@ -982,12 +1003,31 @@ impl DerpServer {
         write_derp_frame(&mut io, &DerpFrame::ServerInfo(b"{}".to_vec())).await?;
 
         let (tx, mut rx) = mpsc::channel::<DerpFrame>(256);
+        for existing in clients.iter() {
+            if *existing.key() != node_key {
+                let _ = existing.value().try_send(DerpFrame::PeerPresent(node_key));
+                let _ = tx.try_send(DerpFrame::PeerPresent(*existing.key()));
+            }
+        }
         clients.insert(node_key, tx.clone());
         let (mut reader, mut writer) = tokio::io::split(io);
         let writer_task = tokio::spawn(async move {
-            while let Some(frame) = rx.recv().await {
-                if write_derp_frame(&mut writer, &frame).await.is_err() {
-                    break;
+            let mut ka = tokio::time::interval(Duration::from_secs(30));
+            ka.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ka.tick().await;
+            loop {
+                tokio::select! {
+                    maybe_frame = rx.recv() => {
+                        let Some(frame) = maybe_frame else { break };
+                        if write_derp_frame(&mut writer, &frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ = ka.tick() => {
+                        if write_derp_frame(&mut writer, &DerpFrame::KeepAlive).await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -1008,6 +1048,9 @@ impl DerpServer {
             }
         }
         clients.remove(&node_key);
+        for existing in clients.iter() {
+            let _ = existing.value().try_send(DerpFrame::PeerGone(node_key));
+        }
         writer_task.abort();
         Ok(())
     }

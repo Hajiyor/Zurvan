@@ -51,6 +51,10 @@ pub struct RelayStats {
 }
 
 pub trait FastPathHook: Send + Sync {
+    fn supports_fast_path(&self) -> bool {
+        true
+    }
+
     fn try_relay<'a, A, B>(
         &'a self,
         a: &'a mut A,
@@ -67,6 +71,10 @@ pub trait FastPathHook: Send + Sync {
 pub struct NoopFastPath;
 
 impl FastPathHook for NoopFastPath {
+    fn supports_fast_path(&self) -> bool {
+        false
+    }
+
     fn try_relay<'a, A, B>(
         &'a self,
         _a: &'a mut A,
@@ -113,7 +121,8 @@ where
         return Err(ZurvanError::Cancelled);
     }
 
-    if config.allow_fast_path
+    let mut try_fast_path = config.allow_fast_path && fast_path.supports_fast_path();
+    if try_fast_path
         && a.is_splice_eligible()
         && b.is_splice_eligible()
         && let Some((a_to_b, b_to_a)) = fast_path.try_relay(a, b, counters, cancel).await?
@@ -139,72 +148,125 @@ where
     let cancel_fut = cancel.cancelled();
     tokio::pin!(cancel_fut);
 
-    let mut relay_fut = std::future::poll_fn(|cx| {
-        if cancel_fut.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Err(ZurvanError::Cancelled));
+    loop {
+        let mut handoff_to_fast_path = false;
+        let phase_stats = {
+            let mut relay_fut = std::future::poll_fn(|cx| {
+                if cancel_fut.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(ZurvanError::Cancelled));
+                }
+
+                let mut made_progress = false;
+
+                loop {
+                    let mut iter_ready = false;
+
+                    match a_to_b.poll_transfer(cx, a, b, counters, true, try_fast_path) {
+                        Poll::Ready(Ok(progressed)) => {
+                            made_progress |= progressed;
+                            if progressed && !a_to_b.is_done() {
+                                iter_ready = true;
+                            }
+                        }
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Pending => {
+                            made_progress |= a_to_b.take_progress_flag();
+                        }
+                    }
+
+                    match b_to_a.poll_transfer(cx, b, a, counters, false, try_fast_path) {
+                        Poll::Ready(Ok(progressed)) => {
+                            made_progress |= progressed;
+                            if progressed && !b_to_a.is_done() {
+                                iter_ready = true;
+                            }
+                        }
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Pending => {
+                            made_progress |= b_to_a.take_progress_flag();
+                        }
+                    }
+
+                    if a_to_b.is_done() && b_to_a.is_done() {
+                        return Poll::Ready(Ok(RelayStats {
+                            a_to_b: a_to_b.total_bytes,
+                            b_to_a: b_to_a.total_bytes,
+                            used_fast_path: false,
+                        }));
+                    }
+
+                    if try_fast_path
+                        && matches!(a_to_b.state, HalfState::Active)
+                        && matches!(b_to_a.state, HalfState::Active)
+                        && a_to_b.pos == a_to_b.cap
+                        && b_to_a.pos == b_to_a.cap
+                        && a.is_splice_eligible()
+                        && b.is_splice_eligible()
+                    {
+                        handoff_to_fast_path = true;
+                        return Poll::Ready(Ok(RelayStats {
+                            a_to_b: a_to_b.total_bytes,
+                            b_to_a: b_to_a.total_bytes,
+                            used_fast_path: true,
+                        }));
+                    }
+
+                    if !iter_ready {
+                        break;
+                    }
+                }
+
+                if (a_to_b.is_done() ^ b_to_a.is_done()) && !half_close_armed {
+                    half_close_armed = true;
+                    half_close_sleep
+                        .as_mut()
+                        .reset(Instant::now() + config.half_close_timeout);
+                }
+
+                if half_close_armed && half_close_sleep.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(ZurvanError::Timeout {
+                        operation: "half-close",
+                        duration: config.half_close_timeout,
+                    }));
+                }
+
+                if made_progress {
+                    active_since_arm = true;
+                } else if idle_sleep.as_mut().poll(cx).is_ready() {
+                    if active_since_arm {
+                        active_since_arm = false;
+                        idle_sleep
+                            .as_mut()
+                            .reset(Instant::now() + config.idle_timeout);
+                        let _ = idle_sleep.as_mut().poll(cx);
+                    } else {
+                        return Poll::Ready(Err(ZurvanError::Timeout {
+                            operation: "idle relay",
+                            duration: config.idle_timeout,
+                        }));
+                    }
+                }
+
+                Poll::Pending
+            });
+
+            (&mut relay_fut).await?
+        };
+
+        if !handoff_to_fast_path {
+            return Ok(phase_stats);
         }
 
-        let mut made_progress = false;
-
-        match a_to_b.poll_transfer(cx, a, b, counters, true) {
-            Poll::Ready(Ok(progressed)) => made_progress |= progressed,
-            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-            Poll::Pending => {
-                made_progress |= a_to_b.take_progress_flag();
-            }
+        if let Some((up, down)) = fast_path.try_relay(a, b, counters, cancel).await? {
+            return Ok(RelayStats {
+                a_to_b: phase_stats.a_to_b.saturating_add(up),
+                b_to_a: phase_stats.b_to_a.saturating_add(down),
+                used_fast_path: true,
+            });
         }
 
-        match b_to_a.poll_transfer(cx, b, a, counters, false) {
-            Poll::Ready(Ok(progressed)) => made_progress |= progressed,
-            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-            Poll::Pending => {
-                made_progress |= b_to_a.take_progress_flag();
-            }
-        }
-
-        if a_to_b.is_done() && b_to_a.is_done() {
-            return Poll::Ready(Ok(RelayStats {
-                a_to_b: a_to_b.total_bytes,
-                b_to_a: b_to_a.total_bytes,
-                used_fast_path: false,
-            }));
-        }
-
-        if (a_to_b.is_done() ^ b_to_a.is_done()) && !half_close_armed {
-            half_close_armed = true;
-            half_close_sleep
-                .as_mut()
-                .reset(Instant::now() + config.half_close_timeout);
-        }
-
-        if half_close_armed && half_close_sleep.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Err(ZurvanError::Timeout {
-                operation: "half-close",
-                duration: config.half_close_timeout,
-            }));
-        }
-
-        if made_progress {
-            active_since_arm = true;
-        } else if idle_sleep.as_mut().poll(cx).is_ready() {
-            if active_since_arm {
-                active_since_arm = false;
-                idle_sleep
-                    .as_mut()
-                    .reset(Instant::now() + config.idle_timeout);
-                let _ = idle_sleep.as_mut().poll(cx);
-            } else {
-                return Poll::Ready(Err(ZurvanError::Timeout {
-                    operation: "idle relay",
-                    duration: config.idle_timeout,
-                }));
-            }
-        }
-
-        Poll::Pending
-    });
-
-    (&mut relay_fut).await
+        try_fast_path = false;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,6 +328,7 @@ impl HalfRelay {
         let slab_size = self.class.bytes();
 
         if bytes_read >= (slab_size * 7) / 8 {
+            self.last_activity = Instant::now();
             if self.class < self.config.max_class {
                 self.saturated_streak = self.saturated_streak.saturating_add(1);
                 if self.saturated_streak >= self.config.scale_up_streak {
@@ -281,8 +344,8 @@ impl HalfRelay {
             let now = Instant::now();
             if now.duration_since(self.last_activity) >= self.config.idle_shrink_after {
                 self.class = self.config.initial_class;
+                self.last_activity = now;
             }
-            self.last_activity = now;
         }
     }
 
@@ -302,6 +365,7 @@ impl HalfRelay {
         writer: &mut W,
         counters: &TrafficCounters,
         is_up: bool,
+        yield_for_handoff: bool,
     ) -> Poll<Result<bool>>
     where
         R: AsyncRead + Unpin,
@@ -355,6 +419,9 @@ impl HalfRelay {
 
                     self.pos = 0;
                     self.cap = 0;
+                    if yield_for_handoff && self.progressed_since_poll {
+                        return Poll::Ready(Ok(true));
+                    }
                     self.maybe_resize_slab();
 
                     let slab = self.ensure_buf();
@@ -369,7 +436,9 @@ impl HalfRelay {
                                 self.pos = 0;
                                 self.cap = n;
                                 self.progressed_since_poll = true;
-                                self.adapt_after_read(n);
+                                if !yield_for_handoff {
+                                    self.adapt_after_read(n);
+                                }
                             }
                         }
                         Poll::Ready(Err(err)) => return Poll::Ready(Err(ZurvanError::Io(err))),

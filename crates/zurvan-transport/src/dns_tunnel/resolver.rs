@@ -108,10 +108,10 @@ impl DnsResolverEndpoint {
             Self::Udp(addr) => exchange_udp(*addr, query, timeout).await,
             Self::Doh {
                 host, port, path, ..
-            }
-            | Self::Doh3 {
-                host, port, path, ..
             } => exchange_doh(host, *port, path, query, timeout).await,
+            Self::Doh3 {
+                host, port, path, ..
+            } => exchange_doh3(host, *port, path, query, timeout).await,
             Self::Dot { addr, sni } => exchange_dot(*addr, sni, query, timeout).await,
             Self::Doq { addr, sni } => exchange_doq(*addr, sni, query, timeout).await,
             Self::Custom { exchange, .. } => {
@@ -176,6 +176,10 @@ fn parse_https_url(rest: &str, default_port: u16) -> Result<(String, u16, String
 }
 
 async fn exchange_udp(addr: SocketAddr, query: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+    if query.len() < 2 {
+        return Err(ZurvanError::Protocol("DNS query shorter than 2 bytes".into()));
+    }
+    let expected_tx = [query[0], query[1]];
     let bind_addr = if addr.is_ipv6() {
         SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
     } else {
@@ -184,14 +188,26 @@ async fn exchange_udp(addr: SocketAddr, query: &[u8], timeout: Duration) -> Resu
     let sock = UdpSocketFactory::new(UdpSocketOptions::default()).bind_tokio(bind_addr)?;
     sock.send_to(query, addr).await?;
     let mut buf = vec![0_u8; 4096];
-    let (n, _) = tokio::time::timeout(timeout, sock.recv_from(&mut buf))
-        .await
-        .map_err(|_| ZurvanError::Timeout {
-            operation: "dns_udp_exchange",
-            duration: timeout,
-        })??;
-    buf.truncate(n);
-    Ok(buf)
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let now = tokio::time::Instant::now();
+        let Some(remaining) = deadline.checked_duration_since(now) else {
+            return Err(ZurvanError::Timeout {
+                operation: "dns_udp_exchange",
+                duration: timeout,
+            });
+        };
+        let (n, src) = tokio::time::timeout(remaining, sock.recv_from(&mut buf))
+            .await
+            .map_err(|_| ZurvanError::Timeout {
+                operation: "dns_udp_exchange",
+                duration: timeout,
+            })??;
+        if src == addr && n >= 2 && buf[0] == expected_tx[0] && buf[1] == expected_tx[1] {
+            buf.truncate(n);
+            return Ok(buf);
+        }
+    }
 }
 
 async fn exchange_dot(
@@ -216,9 +232,6 @@ async fn exchange_dot(
         let mut rlen = [0_u8; 2];
         tls.read_exact(&mut rlen).await?;
         let resp_len = u16::from_be_bytes(rlen) as usize;
-        if resp_len > 65535 {
-            return Err(ZurvanError::Protocol("DoT response too large".into()));
-        }
         let mut resp = vec![0_u8; resp_len];
         tls.read_exact(&mut resp).await?;
         Ok(resp)
@@ -263,12 +276,281 @@ async fn exchange_doh(
         let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
             return Err(ZurvanError::Protocol("malformed DoH HTTP response".into()));
         };
-        Ok(raw[hdr_end + 4..].to_vec())
+        let head = std::str::from_utf8(&raw[..hdr_end])
+            .map_err(|_| ZurvanError::Protocol("non-UTF8 DoH HTTP response header".into()))?;
+        let status_line = head.lines().next().unwrap_or("");
+        let status_code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        if !(200..300).contains(&status_code) {
+            return Err(ZurvanError::Protocol(format!(
+                "DoH HTTP request failed with status '{status_line}'"
+            )));
+        }
+        let mut is_chunked = false;
+        let mut content_length: Option<usize> = None;
+        for line in head.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("transfer-encoding")
+                    && val.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                } else if key.eq_ignore_ascii_case("content-length") {
+                    content_length = val.parse::<usize>().ok();
+                }
+            }
+        }
+        let body = &raw[hdr_end + 4..];
+        if is_chunked {
+            decode_chunked_body(body)
+        } else if let Some(cl) = content_length {
+            if body.len() < cl {
+                return Err(ZurvanError::Protocol("truncated DoH HTTP body".into()));
+            }
+            Ok(body[..cl].to_vec())
+        } else {
+            Ok(body.to_vec())
+        }
     };
     tokio::time::timeout(timeout, fut)
         .await
         .map_err(|_| ZurvanError::Timeout {
             operation: "dns_doh_exchange",
+            duration: timeout,
+        })?
+}
+
+fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else {
+            return Err(ZurvanError::Protocol("malformed chunked DoH body".into()));
+        };
+        let size_str = std::str::from_utf8(&data[..pos])
+            .map_err(|_| ZurvanError::Protocol("invalid chunk size encoding".into()))?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|_| ZurvanError::Protocol("invalid hex chunk size in DoH body".into()))?;
+        data = &data[pos + 2..];
+        if size == 0 {
+            return Ok(out);
+        }
+        if data.len() < size + 2 || &data[size..size + 2] != b"\r\n" {
+            return Err(ZurvanError::Protocol("truncated chunked DoH data".into()));
+        }
+        if out.len().saturating_add(size) > 128 * 1024 {
+            return Err(ZurvanError::Protocol("DoH chunked body exceeds 128 KiB".into()));
+        }
+        out.extend_from_slice(&data[..size]);
+        data = &data[size + 2..];
+    }
+}
+
+fn push_quic_varint(out: &mut Vec<u8>, value: u64) {
+    if value < 64 {
+        out.push(value as u8);
+    } else if value < 16_384 {
+        let v = (value as u16) | 0x4000;
+        out.extend_from_slice(&v.to_be_bytes());
+    } else if value < 1_073_741_824 {
+        let v = (value as u32) | 0x8000_0000;
+        out.extend_from_slice(&v.to_be_bytes());
+    } else {
+        let v = value | 0xc000_0000_0000_0000;
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+}
+
+async fn read_quic_varint(recv: &mut quinn::RecvStream) -> Result<Option<u64>> {
+    let mut first = [0_u8; 1];
+    match recv.read(&mut first).await {
+        Ok(None) | Ok(Some(0)) => return Ok(None),
+        Ok(Some(_)) => {}
+        Err(e) => return Err(ZurvanError::Protocol(format!("DoH3 varint read error: {e}"))),
+    }
+    let tag = first[0] >> 6;
+    let total = 1_usize << tag;
+    let mut val = u64::from(first[0] & 0x3f);
+    if total > 1 {
+        let mut rest = [0_u8; 7];
+        recv.read_exact(&mut rest[..total - 1])
+            .await
+            .map_err(|e| ZurvanError::Protocol(format!("DoH3 varint tail error: {e}")))?;
+        for &b in &rest[..total - 1] {
+            val = (val << 8) | u64::from(b);
+        }
+    }
+    Ok(Some(val))
+}
+
+fn push_qpack_prefixed_int(out: &mut Vec<u8>, prefix_bits: u8, high_mask: u8, mut value: usize) {
+    let max_first = (1_usize << prefix_bits) - 1;
+    if value < max_first {
+        out.push(high_mask | (value as u8));
+        return;
+    }
+    out.push(high_mask | (max_first as u8));
+    value -= max_first;
+    while value >= 128 {
+        out.push(((value as u8) & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn push_qpack_literal_name_ref(out: &mut Vec<u8>, static_idx: usize, value: &[u8]) {
+    push_qpack_prefixed_int(out, 4, 0x50, static_idx);
+    push_qpack_prefixed_int(out, 7, 0x00, value.len());
+    out.extend_from_slice(value);
+}
+
+fn push_qpack_literal_pair(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+    push_qpack_prefixed_int(out, 3, 0x20, name.len());
+    out.extend_from_slice(name);
+    push_qpack_prefixed_int(out, 7, 0x00, value.len());
+    out.extend_from_slice(value);
+}
+
+fn build_h3_doh_headers_frame(host: &str, path: &str, body_len: usize) -> Vec<u8> {
+    let mut block = Vec::with_capacity(128);
+    block.push(0x00);
+    block.push(0x00);
+    block.push(0xd4);
+    block.push(0xd7);
+    push_qpack_literal_name_ref(&mut block, 0, host.as_bytes());
+    push_qpack_literal_name_ref(&mut block, 1, path.as_bytes());
+    push_qpack_literal_pair(&mut block, b"content-type", b"application/dns-message");
+    push_qpack_literal_pair(&mut block, b"accept", b"application/dns-message");
+    let len_str = body_len.to_string();
+    push_qpack_literal_name_ref(&mut block, 4, len_str.as_bytes());
+
+    let mut frame = Vec::with_capacity(8 + block.len());
+    push_quic_varint(&mut frame, 0x01);
+    push_quic_varint(&mut frame, block.len() as u64);
+    frame.extend_from_slice(&block);
+    frame
+}
+
+fn h3_headers_status_is_error(block: &[u8]) -> bool {
+    if block.len() < 3 {
+        return false;
+    }
+    let body = &block[2..];
+    for &b in body {
+        if (b & 0xc0) == 0xc0 {
+            let idx = b & 0x3f;
+            if idx == 25 {
+                return false;
+            }
+            if matches!(idx, 24 | 26 | 27 | 28 | 63) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn exchange_doh3(
+    host: &str,
+    port: u16,
+    path: &str,
+    query: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let fut = async {
+        let addr = tokio::net::lookup_host((host, port))
+            .await?
+            .next()
+            .ok_or_else(|| ZurvanError::InvalidAddress(format!("cannot resolve DoH3 '{host}'")))?;
+        let bind_addr = if addr.is_ipv6() {
+            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        };
+        let opts = crate::quic::QuicOptions {
+            alpn: vec![b"h3".to_vec()],
+            ..crate::quic::QuicOptions::default()
+        };
+        let ep = crate::quic::bind_quic_client(bind_addr, None, &opts)?;
+        let conn = ep
+            .connect(addr, host)
+            .map_err(|e| ZurvanError::Protocol(format!("DoH3 connect error: {e}")))?
+            .await
+            .map_err(|e| ZurvanError::Protocol(format!("DoH3 handshake error: {e}")))?;
+
+        let mut ctrl = conn
+            .open_uni()
+            .await
+            .map_err(|e| ZurvanError::Protocol(format!("DoH3 control stream error: {e}")))?;
+        ctrl.write_all(&[0x00, 0x04, 0x00])
+            .await
+            .map_err(|e| ZurvanError::Protocol(format!("DoH3 SETTINGS write error: {e}")))?;
+
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| ZurvanError::Protocol(format!("DoH3 open_bi error: {e}")))?;
+        let headers_frame = build_h3_doh_headers_frame(host, path, query.len());
+        let mut data_frame = Vec::with_capacity(8 + query.len());
+        push_quic_varint(&mut data_frame, 0x00);
+        push_quic_varint(&mut data_frame, query.len() as u64);
+        data_frame.extend_from_slice(query);
+
+        send.write_all(&headers_frame)
+            .await
+            .map_err(|e| ZurvanError::Protocol(format!("DoH3 HEADERS write error: {e}")))?;
+        send.write_all(&data_frame)
+            .await
+            .map_err(|e| ZurvanError::Protocol(format!("DoH3 DATA write error: {e}")))?;
+        let _ = send.finish();
+
+        let mut dns_resp = Vec::new();
+        while let Some(frame_type) = read_quic_varint(&mut recv).await? {
+            let Some(frame_len) = read_quic_varint(&mut recv).await? else {
+                break;
+            };
+            if frame_len > 128 * 1024 {
+                return Err(ZurvanError::Protocol("DoH3 frame exceeds 128 KiB".into()));
+            }
+            let mut payload = vec![0_u8; frame_len as usize];
+            if frame_len > 0 {
+                recv.read_exact(&mut payload)
+                    .await
+                    .map_err(|e| ZurvanError::Protocol(format!("DoH3 frame read error: {e}")))?;
+            }
+            match frame_type {
+                0x00 => {
+                    if dns_resp.len().saturating_add(payload.len()) > 128 * 1024 {
+                        return Err(ZurvanError::Protocol("DoH3 response exceeds 128 KiB".into()));
+                    }
+                    dns_resp.extend_from_slice(&payload);
+                }
+                0x01 => {
+                    if h3_headers_status_is_error(&payload) {
+                        return Err(ZurvanError::Protocol(
+                            "DoH3 server returned non-2xx status".into(),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if dns_resp.is_empty() {
+            return Err(ZurvanError::Protocol("empty DoH3 DNS response".into()));
+        }
+        Ok(dns_resp)
+    };
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| ZurvanError::Timeout {
+            operation: "dns_doh3_exchange",
             duration: timeout,
         })?
 }
@@ -443,8 +725,8 @@ impl ResolverPool {
     }
 
     pub async fn exchange(&self, query: &[u8]) -> Result<Vec<u8>> {
-        if self.schedule == ResolverSchedule::Duplicate && self.resolvers.len() >= 2 {
-            return self.exchange_duplicate(query).await;
+        if matches!(self.schedule, ResolverSchedule::Duplicate) && self.resolvers.len() >= 2 {
+            return self.exchange_concurrent(query).await;
         }
         let attempts = self.resolvers.len().min(3);
         let mut last_err = None;
@@ -465,50 +747,37 @@ impl ResolverPool {
         Err(last_err.unwrap_or_else(|| ZurvanError::Other("all DNS resolvers failed".into())))
     }
 
-    async fn exchange_duplicate(&self, query: &[u8]) -> Result<Vec<u8>> {
-        let idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed);
-        let r1 = Arc::clone(&self.resolvers[idx % self.resolvers.len()]);
-        let r2 = Arc::clone(&self.resolvers[(idx + 1) % self.resolvers.len()]);
-        let q1 = Bytes::copy_from_slice(query);
-        let q2 = q1.clone();
-        let timeout = self.timeout;
-        let start = Instant::now();
-        let f1 = async move {
-            let res = r1.endpoint.exchange(&q1, timeout).await;
-            if res.is_ok() {
-                r1.record_success(start.elapsed());
-            } else {
-                r1.record_failure().await;
-            }
-            res
-        };
-        let f2 = async move {
-            let res = r2.endpoint.exchange(&q2, timeout).await;
-            if res.is_ok() {
-                r2.record_success(start.elapsed());
-            } else {
-                r2.record_failure().await;
-            }
-            res
-        };
-        tokio::pin!(f1);
-        tokio::pin!(f2);
-        tokio::select! {
-            res1 = &mut f1 => {
-                if res1.is_ok() {
-                    res1
+    async fn exchange_concurrent(&self, query: &[u8]) -> Result<Vec<u8>> {
+        let count = 2.min(self.resolvers.len());
+        let start_idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed);
+        let mut join_set = tokio::task::JoinSet::new();
+        for offset in 0..count {
+            let r = Arc::clone(&self.resolvers[(start_idx + offset) % self.resolvers.len()]);
+            let q = Bytes::copy_from_slice(query);
+            let timeout = self.timeout;
+            join_set.spawn(async move {
+                let start = Instant::now();
+                let res = r.endpoint.exchange(&q, timeout).await;
+                if res.is_ok() {
+                    r.record_success(start.elapsed());
                 } else {
-                    f2.await
+                    r.record_failure().await;
                 }
-            }
-            res2 = &mut f2 => {
-                if res2.is_ok() {
-                    res2
-                } else {
-                    f1.await
+                res
+            });
+        }
+        let mut last_err = None;
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Ok(resp)) => {
+                    join_set.abort_all();
+                    return Ok(resp);
                 }
+                Ok(Err(err)) => last_err = Some(err),
+                Err(_) => {}
             }
         }
+        Err(last_err.unwrap_or_else(|| ZurvanError::Other("all DNS resolvers failed".into())))
     }
 
     pub async fn probe_resolver_capabilities(
@@ -533,7 +802,9 @@ impl ResolverPool {
             };
             let start = Instant::now();
             if let Ok(resp) = endpoint.exchange(&q, timeout).await
-                && extract_dns_response_payload(&resp, rr, domain).is_ok()
+                && let Ok((rid, payload)) = extract_dns_response_payload(&resp, rr, domain)
+                && rid == 0x1337
+                && !payload.is_empty()
             {
                 let elapsed = start.elapsed();
                 best_rtt = Some(best_rtt.map_or(elapsed, |prev: Duration| prev.min(elapsed)));
@@ -550,7 +821,10 @@ impl ResolverPool {
             let probe = vec![0x5a_u8; payload_len];
             if let Ok(qname) = encode_query_name(&probe, domain, candidate, false)
                 && let Ok(q) = build_dns_query(0x1338, &qname, DnsRecordType::Txt, 1232)
-                && endpoint.exchange(&q, timeout).await.is_ok()
+                && let Ok(resp) = endpoint.exchange(&q, timeout).await
+                && let Ok((rid, _)) =
+                    extract_dns_response_payload(&resp, DnsRecordType::Txt, domain)
+                && rid == 0x1338
             {
                 max_qname = candidate;
             }

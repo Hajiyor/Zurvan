@@ -1,10 +1,12 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 #[cfg(target_os = "linux")]
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr};
+#[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use tokio::net::{TcpStream, UdpSocket};
+use tracing::warn;
 use zurvan_common::{Result, ZurvanError};
 
 #[derive(Debug, Clone)]
@@ -45,25 +47,64 @@ impl Default for TproxyConfig {
     }
 }
 
+fn parse_validated_cidr(entry: &str) -> Option<(IpAddr, u8)> {
+    let trimmed = entry.trim();
+    let (ip_str, prefix_str) = trimmed.split_once('/')?;
+    let ip = ip_str.parse::<IpAddr>().ok()?;
+    let prefix = prefix_str.parse::<u8>().ok()?;
+    let max_prefix = match ip {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    };
+    (prefix <= max_prefix).then_some((ip, prefix))
+}
+
 pub fn generate_nftables_ruleset(cfg: &TproxyConfig) -> String {
     use std::fmt::Write;
+    let mut bypass_v4: Vec<String> = Vec::new();
+    let mut bypass_v6: Vec<String> = vec![
+        "::1/128".to_owned(),
+        "fc00::/7".to_owned(),
+        "fe80::/10".to_owned(),
+        "ff00::/8".to_owned(),
+    ];
+    for entry in &cfg.bypass_cidrs {
+        if let Some((ip, prefix)) = parse_validated_cidr(entry) {
+            let formatted = format!("{ip}/{prefix}");
+            match ip {
+                IpAddr::V4(_) => {
+                    if !bypass_v4.contains(&formatted) {
+                        bypass_v4.push(formatted);
+                    }
+                }
+                IpAddr::V6(_) => {
+                    if !bypass_v6.contains(&formatted) {
+                        bypass_v6.push(formatted);
+                    }
+                }
+            }
+        } else {
+            warn!(cidr = %entry, "ignoring invalid bypass CIDR entry in nftables ruleset");
+        }
+    }
+
     let mut out = String::new();
     let _ = writeln!(out, "table inet zurvan_tproxy {{");
     let _ = writeln!(out, "  set bypass_v4 {{");
     let _ = writeln!(out, "    type ipv4_addr");
     let _ = writeln!(out, "    flags interval");
-    if !cfg.bypass_cidrs.is_empty() {
-        let joined = cfg.bypass_cidrs.join(", ");
+    if !bypass_v4.is_empty() {
+        let joined = bypass_v4.join(", ");
         let _ = writeln!(out, "    elements = {{ {joined} }}");
     }
     let _ = writeln!(out, "  }}");
     let _ = writeln!(out, "  set bypass_v6 {{");
     let _ = writeln!(out, "    type ipv6_addr");
     let _ = writeln!(out, "    flags interval");
-    let _ = writeln!(
-        out,
-        "    elements = {{ ::1/128, fc00::/7, fe80::/10, ff00::/8 }}"
-    );
+    if !bypass_v6.is_empty() {
+        let joined = bypass_v6.join(", ");
+        let _ = writeln!(out, "    elements = {{ {joined} }}");
+    }
     let _ = writeln!(out, "  }}");
     let _ = writeln!(out, "  chain prerouting {{");
     let _ = writeln!(
@@ -77,12 +118,23 @@ pub fn generate_nftables_ruleset(cfg: &TproxyConfig) -> String {
             "    ip daddr != 127.0.0.0/8 udp dport 53 tproxy ip to :{} meta mark set {:#x} accept",
             cfg.tproxy_port, cfg.tproxy_fwmark
         );
+        let _ = writeln!(
+            out,
+            "    ip6 daddr != ::1/128 udp dport 53 tproxy ip6 to :{} meta mark set {:#x} accept",
+            cfg.tproxy_port, cfg.tproxy_fwmark
+        );
     }
     let _ = writeln!(out, "    ip daddr @bypass_v4 return");
+    let _ = writeln!(out, "    ip6 daddr @bypass_v6 return");
     if cfg.enable_tcp {
         let _ = writeln!(
             out,
             "    meta nfproto ipv4 meta l4proto tcp tproxy ip to :{} meta mark set {:#x} accept",
+            cfg.tproxy_port, cfg.tproxy_fwmark
+        );
+        let _ = writeln!(
+            out,
+            "    meta nfproto ipv6 meta l4proto tcp tproxy ip6 to :{} meta mark set {:#x} accept",
             cfg.tproxy_port, cfg.tproxy_fwmark
         );
     }
@@ -90,6 +142,11 @@ pub fn generate_nftables_ruleset(cfg: &TproxyConfig) -> String {
         let _ = writeln!(
             out,
             "    meta nfproto ipv4 meta l4proto udp tproxy ip to :{} meta mark set {:#x} accept",
+            cfg.tproxy_port, cfg.tproxy_fwmark
+        );
+        let _ = writeln!(
+            out,
+            "    meta nfproto ipv6 meta l4proto udp tproxy ip6 to :{} meta mark set {:#x} accept",
             cfg.tproxy_port, cfg.tproxy_fwmark
         );
     }
@@ -106,12 +163,23 @@ pub fn generate_nftables_ruleset(cfg: &TproxyConfig) -> String {
             "    ip daddr != 127.0.0.0/8 udp dport 53 meta mark set {:#x} accept",
             cfg.tproxy_fwmark
         );
+        let _ = writeln!(
+            out,
+            "    ip6 daddr != ::1/128 udp dport 53 meta mark set {:#x} accept",
+            cfg.tproxy_fwmark
+        );
     }
     let _ = writeln!(out, "    ip daddr @bypass_v4 return");
+    let _ = writeln!(out, "    ip6 daddr @bypass_v6 return");
     if cfg.enable_tcp {
         let _ = writeln!(
             out,
             "    meta nfproto ipv4 meta l4proto tcp meta mark set {:#x} accept",
+            cfg.tproxy_fwmark
+        );
+        let _ = writeln!(
+            out,
+            "    meta nfproto ipv6 meta l4proto tcp meta mark set {:#x} accept",
             cfg.tproxy_fwmark
         );
     }
@@ -119,6 +187,11 @@ pub fn generate_nftables_ruleset(cfg: &TproxyConfig) -> String {
         let _ = writeln!(
             out,
             "    meta nfproto ipv4 meta l4proto udp meta mark set {:#x} accept",
+            cfg.tproxy_fwmark
+        );
+        let _ = writeln!(
+            out,
+            "    meta nfproto ipv6 meta l4proto udp meta mark set {:#x} accept",
             cfg.tproxy_fwmark
         );
     }
@@ -130,10 +203,6 @@ pub fn generate_nftables_ruleset(cfg: &TproxyConfig) -> String {
     );
     let _ = writeln!(out, "    meta mark {:#x} return", cfg.bypass_fwmark);
     let _ = writeln!(out, "    ip6 daddr @bypass_v6 return");
-    let _ = writeln!(
-        out,
-        "    meta nfproto ipv6 reject with icmpx type admin-prohibited"
-    );
     let _ = writeln!(out, "  }}");
     let _ = writeln!(out, "}}");
     out
@@ -197,6 +266,7 @@ impl std::fmt::Debug for TproxyGuard {
 }
 
 impl TproxyGuard {
+    #[cfg(target_os = "linux")]
     pub fn apply_system(cfg: &TproxyConfig) -> Result<Self> {
         let nft_ruleset = generate_nftables_ruleset(cfg);
         let (apply_ip, teardown_ip) = generate_tproxy_ip_rules(cfg);
@@ -227,6 +297,13 @@ impl TproxyGuard {
             teardown_cmds: Mutex::new(teardown_ip),
             rollback_exec,
         })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn apply_system(_cfg: &TproxyConfig) -> Result<Self> {
+        Err(ZurvanError::Protocol(
+            "TPROXY system setup is only supported on Linux".into(),
+        ))
     }
 
     pub fn apply_with<FNft, FIp>(
@@ -271,6 +348,7 @@ impl Drop for TproxyGuard {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn run_nft_stdin(ruleset: &str) -> Result<()> {
     use std::io::Write;
     let mut child = Command::new("nft")
@@ -296,6 +374,7 @@ fn run_nft_stdin(ruleset: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn run_ip_batch_stdin(args: &[&str], script: &str) -> Result<()> {
     use std::io::Write;
     if script.is_empty() {
@@ -325,6 +404,7 @@ fn run_ip_batch_stdin(args: &[&str], script: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn run_shell_free_cmd(cmd: &str) -> Result<()> {
     let parts: Vec<&str> = cmd.split_whitespace().collect();
     let Some((prog, args)) = parts.split_first() else {
@@ -533,10 +613,10 @@ fn sockaddr_storage_to_std(storage: &libc::sockaddr_storage) -> Option<SocketAdd
 
 #[cfg(not(target_os = "linux"))]
 pub async fn recv_tproxy_udp(
-    socket: &UdpSocket,
-    buf: &mut [u8],
+    _socket: &UdpSocket,
+    _buf: &mut [u8],
 ) -> Result<(usize, SocketAddr, SocketAddr)> {
-    let local = socket.local_addr().map_err(ZurvanError::Io)?;
-    let (n, src) = socket.recv_from(buf).await.map_err(ZurvanError::Io)?;
-    Ok((n, src, local))
+    Err(ZurvanError::Protocol(
+        "TPROXY IP_RECVORIGDSTADDR is only supported on Linux".into(),
+    ))
 }

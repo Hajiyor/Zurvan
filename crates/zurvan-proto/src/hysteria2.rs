@@ -192,15 +192,30 @@ pub async fn read_hy2_tcp_response<R: AsyncRead + Unpin>(reader: &mut R) -> Resu
     let status = reader.read_u8().await?;
     let msg_len = usize::try_from(read_quic_varint(reader).await?)
         .map_err(|_| ZurvanError::Protocol("Hysteria 2 message length overflow".to_owned()))?;
-    let mut msg = vec![0_u8; msg_len.min(1024)];
+    if msg_len > 16_384 {
+        return Err(ZurvanError::Protocol(
+            "Hysteria 2 response message exceeds 16 KiB limit".to_owned(),
+        ));
+    }
+    let mut msg = vec![0_u8; msg_len];
     if msg_len > 0 {
         reader.read_exact(&mut msg).await?;
     }
     let pad_len = usize::try_from(read_quic_varint(reader).await?)
         .map_err(|_| ZurvanError::Protocol("Hysteria 2 resp padding overflow".to_owned()))?;
+    if pad_len > 65_536 {
+        return Err(ZurvanError::Protocol(
+            "Hysteria 2 response padding exceeds 64 KiB limit".to_owned(),
+        ));
+    }
     if pad_len > 0 {
-        let mut discard = vec![0_u8; pad_len.min(4096)];
-        reader.read_exact(&mut discard).await?;
+        let mut remaining = pad_len;
+        let mut discard = [0_u8; 4096];
+        while remaining > 0 {
+            let chunk = remaining.min(discard.len());
+            reader.read_exact(&mut discard[..chunk]).await?;
+            remaining -= chunk;
+        }
     }
     if status == 0 {
         Ok(())
@@ -542,14 +557,15 @@ fn decode_qpack_string(data: &[u8], prefix_bits: u8) -> Option<(String, usize)> 
     Some((s, end))
 }
 
-pub fn extract_hy2_auth_password(frame: &[u8]) -> Option<String> {
+fn decode_qpack_header_value(frame: &[u8], target_name: &str) -> Option<String> {
     let (frame_type, consumed_t) = decode_quic_varint_slice(frame).ok()?;
     if frame_type != 0x01 {
         return None;
     }
     let (frame_len, consumed_l) = decode_quic_varint_slice(&frame[consumed_t..]).ok()?;
     let start = consumed_t + consumed_l;
-    let end = start.saturating_add(frame_len as usize).min(frame.len());
+    let body_len = usize::try_from(frame_len).ok()?;
+    let end = start.checked_add(body_len)?;
     let block = frame.get(start..end)?;
     if block.len() < 2 {
         return None;
@@ -560,8 +576,30 @@ pub fn extract_hy2_auth_password(frame: &[u8]) -> Option<String> {
     while pos < block.len() {
         let b = block[pos];
         if (b & 0x80) != 0 {
-            let (_, n) = decode_qpack_prefixed_int(&block[pos..], 6)?;
+            let (idx, n) = decode_qpack_prefixed_int(&block[pos..], 6)?;
             pos += n;
+            if target_name.eq_ignore_ascii_case(":status") {
+                let status = match idx {
+                    24 => Some("103"),
+                    25 => Some("200"),
+                    26 => Some("304"),
+                    27 => Some("404"),
+                    28 => Some("503"),
+                    63 => Some("100"),
+                    64 => Some("204"),
+                    65 => Some("206"),
+                    66 => Some("302"),
+                    67 => Some("400"),
+                    68 => Some("403"),
+                    69 => Some("421"),
+                    70 => Some("425"),
+                    71 => Some("500"),
+                    _ => None,
+                };
+                if let Some(s) = status {
+                    return Some(s.to_owned());
+                }
+            }
         } else if (b & 0x40) != 0 {
             let (_, n1) = decode_qpack_prefixed_int(&block[pos..], 4)?;
             pos += n1;
@@ -572,20 +610,29 @@ pub fn extract_hy2_auth_password(frame: &[u8]) -> Option<String> {
             pos += n1;
             let (val, n2) = decode_qpack_string(block.get(pos..)?, 7)?;
             pos += n2;
-            if name.eq_ignore_ascii_case("hysteria-auth") {
+            if name.eq_ignore_ascii_case(target_name) {
                 return Some(val);
             }
         } else if (b & 0x10) != 0 {
             let (_, n) = decode_qpack_prefixed_int(&block[pos..], 4)?;
             pos += n;
         } else {
-            let (_, n1) = decode_qpack_prefixed_int(&block[pos..], 3)?;
+            let (name_idx, n1) = decode_qpack_prefixed_int(&block[pos..], 3)?;
             pos += n1;
-            let (_, n2) = decode_qpack_string(block.get(pos..)?, 7)?;
+            let (val, n2) = decode_qpack_string(block.get(pos..)?, 7)?;
             pos += n2;
+            if target_name.eq_ignore_ascii_case(":status")
+                && matches!(name_idx, 24..=28 | 63..=71)
+            {
+                return Some(val);
+            }
         }
     }
     None
+}
+
+pub fn extract_hy2_auth_password(frame: &[u8]) -> Option<String> {
+    decode_qpack_header_value(frame, "hysteria-auth")
 }
 
 pub fn encode_hy2_h3_auth_request(password: &str, rx_bps: u64) -> Vec<u8> {
@@ -618,38 +665,38 @@ pub fn encode_hy2_h3_auth_response(status: u16, udp_enabled: bool, rx_bps: u64) 
     encode_h3_frame(0x01, &header_block)
 }
 
-fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
-}
-
 pub fn verify_hy2_h3_auth_response(raw: &[u8]) -> Result<()> {
-    let (frame_type, consumed_t) = decode_quic_varint_slice(raw)?;
+    let (frame_type, _) = decode_quic_varint_slice(raw)?;
     if frame_type != 0x01 {
         return Err(ZurvanError::Protocol(format!(
             "unexpected Hysteria2 auth HTTP/3 frame type: {frame_type:#x}"
         )));
     }
-    let (frame_len, consumed_l) = decode_quic_varint_slice(&raw[consumed_t..])?;
-    let body_start = consumed_t + consumed_l;
-    let body_len = usize::try_from(frame_len)
-        .map_err(|_| ZurvanError::Protocol("Hysteria2 auth frame length overflow".to_owned()))?;
-    let body_end = body_start.saturating_add(body_len).min(raw.len());
-    let body = &raw[body_start..body_end];
-    if contains_subslice(body, b"233") {
-        Ok(())
-    } else {
-        Err(ZurvanError::Protocol(
-            "Hysteria2 server rejected /auth handshake (expected HTTP/3 233)".to_owned(),
-        ))
+    match decode_qpack_header_value(raw, ":status").as_deref() {
+        Some("233") => Ok(()),
+        Some(other) => Err(ZurvanError::Protocol(format!(
+            "Hysteria2 server rejected /auth handshake (status {other}, expected 233)"
+        ))),
+        None => Err(ZurvanError::Protocol(
+            "Hysteria2 /auth response missing HTTP/3 :status header".to_owned(),
+        )),
     }
 }
+
+type Hy2UdpRx = tokio::sync::mpsc::Receiver<(Bytes, String)>;
+type Hy2UdpTx = tokio::sync::mpsc::Sender<(Bytes, String)>;
 
 struct Hy2Session {
     _endpoint: quinn::Endpoint,
     conn: quinn::Connection,
+    udp_sessions: std::sync::Arc<DashMap<u32, Hy2UdpTx>>,
+    udp_demux_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Hy2Session {
+    fn drop(&mut self) {
+        self.udp_demux_task.abort();
+    }
 }
 
 impl std::fmt::Debug for Hy2Session {
@@ -683,12 +730,24 @@ pub struct Hy2UdpPacketConn {
     conn: quinn::Connection,
     session_id: u32,
     next_packet_id: AtomicU16,
-    reassembler: Hy2UdpReassembler,
+    rx: tokio::sync::Mutex<Hy2UdpRx>,
+    udp_sessions: std::sync::Arc<DashMap<u32, Hy2UdpTx>>,
     local_addr: std::net::SocketAddr,
 }
 
+impl Drop for Hy2UdpPacketConn {
+    fn drop(&mut self) {
+        self.udp_sessions.remove(&self.session_id);
+    }
+}
+
 impl Hy2UdpPacketConn {
-    fn new(conn: quinn::Connection, session_id: u32) -> Self {
+    fn new(
+        conn: quinn::Connection,
+        session_id: u32,
+        rx: Hy2UdpRx,
+        udp_sessions: std::sync::Arc<DashMap<u32, Hy2UdpTx>>,
+    ) -> Self {
         let local_addr = std::net::SocketAddr::new(
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             0,
@@ -697,7 +756,8 @@ impl Hy2UdpPacketConn {
             conn,
             session_id,
             next_packet_id: AtomicU16::new(1),
-            reassembler: Hy2UdpReassembler::new(256),
+            rx: tokio::sync::Mutex::new(rx),
+            udp_sessions,
             local_addr,
         }
     }
@@ -709,25 +769,15 @@ impl zurvan_common::PacketConn for Hy2UdpPacketConn {
         buf: &'a mut [u8],
     ) -> zurvan_common::BoxFuture<'a, Result<(usize, zurvan_common::Address)>> {
         Box::pin(async move {
-            loop {
-                let dgram = self
-                    .conn
-                    .read_datagram()
-                    .await
-                    .map_err(|e| ZurvanError::Protocol(format!("Hysteria2 UDP recv: {e}")))?;
-                let Ok(frag) = decode_hy2_udp_fragment(&dgram) else {
-                    continue;
-                };
-                if frag.session_id != self.session_id {
-                    continue;
-                }
-                if let Some((addr_str, payload)) = self.reassembler.push(frag) {
-                    let addr = parse_hy2_address(&addr_str)?;
-                    let n = payload.len().min(buf.len());
-                    buf[..n].copy_from_slice(&payload[..n]);
-                    return Ok((n, addr));
-                }
-            }
+            let mut rx = self.rx.lock().await;
+            let (payload, addr_str) = rx
+                .recv()
+                .await
+                .ok_or(ZurvanError::Closed("Hysteria2 UDP session closed"))?;
+            let addr = parse_hy2_address(&addr_str)?;
+            let n = payload.len().min(buf.len());
+            buf[..n].copy_from_slice(&payload[..n]);
+            Ok((n, addr))
         })
     }
 
@@ -760,13 +810,18 @@ impl zurvan_common::PacketConn for Hy2UdpPacketConn {
     }
 
     fn close(&self) -> zurvan_common::BoxFuture<'_, Result<()>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.udp_sessions.remove(&self.session_id);
+            Ok(())
+        })
     }
 }
 
 #[derive(Debug)]
 pub struct Hysteria2Outbound {
     config: Hysteria2OutboundConfig,
+    insecure: bool,
+    alpn: Vec<Vec<u8>>,
     session: tokio::sync::Mutex<Option<std::sync::Arc<Hy2Session>>>,
     next_udp_session: std::sync::atomic::AtomicU32,
 }
@@ -775,13 +830,29 @@ impl Hysteria2Outbound {
     pub fn new(config: Hysteria2OutboundConfig) -> Self {
         Self {
             config,
+            insecure: false,
+            alpn: vec![b"h3".to_vec()],
             session: tokio::sync::Mutex::new(None),
             next_udp_session: std::sync::atomic::AtomicU32::new(1),
         }
     }
 
+    #[must_use]
+    pub const fn with_insecure(mut self, insecure: bool) -> Self {
+        self.insecure = insecure;
+        self
+    }
+
+    #[must_use]
+    pub fn with_alpn(mut self, alpn: Vec<Vec<u8>>) -> Self {
+        if !alpn.is_empty() {
+            self.alpn = alpn;
+        }
+        self
+    }
+
     async fn connect_fresh_session(&self) -> Result<std::sync::Arc<Hy2Session>> {
-        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
         use zurvan_transport::{QuicCongestionControl, QuicOptions, bind_quic_client};
 
         let remote_addr =
@@ -795,6 +866,12 @@ impl Hysteria2Outbound {
                     ))
                 })?;
 
+        if self.insecure {
+            tracing::warn!(
+                tag = %self.config.tag,
+                "Hysteria2 insecure TLS mode requested; bind_quic_client does not yet expose skip-verify"
+            );
+        }
         let cc = if let Some(mbps) = self.config.up_mbps {
             QuicCongestionControl::Brutal {
                 target_bps: mbps.saturating_mul(125_000),
@@ -804,14 +881,18 @@ impl Hysteria2Outbound {
         };
         let quic_opts = QuicOptions {
             congestion: cc,
-            alpn: vec![b"h3".to_vec()],
+            alpn: self.alpn.clone(),
             salamander_password: self.config.obfs_password.clone(),
             hop_ports: self.config.hop_ports.clone(),
             hop_interval: self.config.hop_interval,
             logical_server_port: self.config.server_port,
             ..QuicOptions::default()
         };
-        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let bind_addr = if remote_addr.is_ipv6() {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        };
         let endpoint = bind_quic_client(bind_addr, None, &quic_opts)?;
         let sni = if self.config.server_name.is_empty() {
             self.config.server.as_str()
@@ -867,9 +948,30 @@ impl Hysteria2Outbound {
         .map_err(|e| ZurvanError::Protocol(format!("Hysteria2 read auth response: {e}")))?;
         verify_hy2_h3_auth_response(&auth_resp)?;
 
+        let udp_sessions: std::sync::Arc<DashMap<u32, Hy2UdpTx>> =
+            std::sync::Arc::new(DashMap::new());
+        let demux_sessions = std::sync::Arc::clone(&udp_sessions);
+        let demux_conn = conn.clone();
+        let udp_demux_task = tokio::spawn(async move {
+            let reassembler = Hy2UdpReassembler::new(256);
+            while let Ok(dgram) = demux_conn.read_datagram().await {
+                let Ok(frag) = decode_hy2_udp_fragment(&dgram) else {
+                    continue;
+                };
+                let sid = frag.session_id;
+                if let Some((addr_str, payload)) = reassembler.push(frag)
+                    && let Some(tx) = demux_sessions.get(&sid)
+                {
+                    let _ = tx.try_send((payload, addr_str));
+                }
+            }
+        });
+
         Ok(std::sync::Arc::new(Hy2Session {
             _endpoint: endpoint,
             conn,
+            udp_sessions,
+            udp_demux_task,
         }))
     }
 
@@ -933,9 +1035,13 @@ impl Hysteria2Outbound {
     async fn dial_udp_inner(&self) -> Result<zurvan_common::BoxedPacketConn> {
         let (session, _) = self.get_or_connect_session().await?;
         let session_id = self.next_udp_session.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::mpsc::channel(128);
+        session.udp_sessions.insert(session_id, tx);
         Ok(Box::new(Hy2UdpPacketConn::new(
             session.conn.clone(),
             session_id,
+            rx,
+            std::sync::Arc::clone(&session.udp_sessions),
         )))
     }
 }

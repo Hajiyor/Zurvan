@@ -129,10 +129,11 @@ pub struct IodineReassembler {
 
 impl IodineReassembler {
     pub fn push(&mut self, frag: IodineFragment) -> Option<Vec<u8>> {
-        if self.pending.len() > 128 {
-            let now = Instant::now();
-            self.pending
-                .retain(|_, v| now.duration_since(v.created) < Duration::from_secs(5));
+        let now = Instant::now();
+        self.pending
+            .retain(|_, v| now.duration_since(v.created) < Duration::from_secs(5));
+        if self.pending.len() >= 128 && !self.pending.contains_key(&(frag.user_id, frag.seq_id)) {
+            return None;
         }
         let idx = usize::from(frag.frag_id);
         if idx >= 32 {
@@ -172,9 +173,16 @@ pub fn fragment_ipv4_for_iodine(
 ) -> Vec<IodineFragment> {
     let cap = max_frag_bytes.max(32);
     let chunks: Vec<&[u8]> = ipv4_packet.chunks(cap).collect();
-    let total = chunks.len();
+    if chunks.len() > 32 {
+        tracing::warn!(
+            fragments = chunks.len(),
+            "iodine IPv4 packet exceeds 32-fragment limit; truncating"
+        );
+    }
+    let total = chunks.len().min(32);
     chunks
         .into_iter()
+        .take(total)
         .enumerate()
         .map(|(i, c)| IodineFragment {
             user_id,
@@ -254,20 +262,45 @@ impl IodineStream {
             let mut tx_id = 1_u16;
             let mut buf = vec![0_u8; 4096];
 
-            let login_hash = compute_iodine_login_hash(&config.password, 1);
+            let login_seed: u32 = rand::random();
+            let login_hash = compute_iodine_login_hash(&config.password, login_seed);
+            let mut login_payload = Vec::with_capacity(20);
+            login_payload.extend_from_slice(&login_seed.to_be_bytes());
+            login_payload.extend_from_slice(&login_hash);
             let login_frag = IodineFragment {
                 user_id: config.user_id,
                 seq_id,
                 frag_id: 0,
                 is_last: true,
-                payload: login_hash.to_vec(),
+                payload: login_payload,
             };
             if let Ok(qname) = login_frag.encode_qname(&config.domain, config.encoding)
                 && let Ok(qbytes) = build_dns_query(tx_id, &qname, config.record_type, 1232)
             {
-                let _ = resolvers.exchange(&qbytes).await;
+                match resolvers.exchange(&qbytes).await {
+                    Ok(resp) => {
+                        match extract_dns_response_payload(
+                            &resp,
+                            config.record_type,
+                            &config.domain,
+                        ) {
+                            Ok((resp_tx, _)) if resp_tx == tx_id => {}
+                            Ok(_) | Err(_) => {
+                                tracing::warn!("iodine login handshake rejected by server");
+                                return;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "iodine login handshake failed");
+                        return;
+                    }
+                }
                 tx_id = tx_id.wrapping_add(1);
                 seq_id = seq_id.wrapping_add(1);
+            } else {
+                tracing::warn!("failed to encode iodine login query");
+                return;
             }
 
             let mut poll_tick = tokio::time::interval(config.poll_interval);

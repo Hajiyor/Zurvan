@@ -183,6 +183,9 @@ impl TunDevice for MacOsTunDevice {
                     return Err(ZurvanError::Io(err));
                 }
                 let n = n as usize;
+                if n == 0 {
+                    return Err(ZurvanError::Closed("macOS utun device closed"));
+                }
                 if n <= UTUN_HEADER_LEN {
                     continue;
                 }
@@ -202,7 +205,11 @@ impl TunDevice for MacOsTunDevice {
             let family: u32 = match packet[0] >> 4 {
                 4 => libc::AF_INET as u32,
                 6 => libc::AF_INET6 as u32,
-                _ => return Ok(()),
+                other => {
+                    return Err(ZurvanError::Protocol(format!(
+                        "unsupported IP version for macOS utun packet: {other}"
+                    )));
+                }
             };
             let header = family.to_be_bytes();
 

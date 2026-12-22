@@ -255,6 +255,7 @@ mod tests {
         dtls_pkt[0] = 22;
         dtls_pkt[1] = 0xFE;
         dtls_pkt[2] = 0xFD;
+        dtls_pkt[11..13].copy_from_slice(&15_u16.to_be_bytes());
         dtls_pkt[13] = 1;
         assert_eq!(sniff_udp(&dtls_pkt).unwrap().protocol, SniffProtocol::Dtls);
 

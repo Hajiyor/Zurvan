@@ -9,6 +9,7 @@ use crate::schema::{Config, InboundSettings, OutboundSettings};
 pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
     let mut issues = Vec::new();
 
+    validate_log(config, &mut issues);
     let inbound_tags = validate_inbounds(config, &mut issues);
     let outbound_tags = validate_outbounds(config, &mut issues);
     let rule_set_tags = validate_rule_sets(config, &mut issues);
@@ -22,6 +23,9 @@ pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
     );
     validate_dns(config, &outbound_tags, &rule_set_tags, &mut issues);
     validate_api(config, &mut issues);
+    validate_reverse(config, &mut issues);
+    validate_policy(config, &mut issues);
+    validate_services(config, &mut issues);
     validate_experimental(config, &mut issues);
 
     if issues.is_empty() {
@@ -172,17 +176,106 @@ fn validate_inbound_settings(
                 ));
             }
         }
-        InboundSettings::Socks { .. }
-        | InboundSettings::Http { .. }
-        | InboundSettings::Mixed { .. }
-        | InboundSettings::Tproxy { .. }
-        | InboundSettings::Redirect
-        | InboundSettings::Tailscale { .. }
-        | InboundSettings::Masque { .. }
-        | InboundSettings::Naive { .. }
-        | InboundSettings::ShadowTls { .. }
-        | InboundSettings::Hysteria1 { .. }
-        | InboundSettings::Mieru { .. } => {}
+        InboundSettings::Socks { users }
+        | InboundSettings::Http { users }
+        | InboundSettings::Mixed { users } => {
+            for (u_idx, user) in users.iter().enumerate() {
+                validate_non_empty(
+                    format!("{prefix}.users[{u_idx}].username"),
+                    &user.username,
+                    "username",
+                    issues,
+                );
+                validate_non_empty_secret(
+                    &format!("{prefix}.users[{u_idx}]"),
+                    "password",
+                    &user.password,
+                    "password",
+                    issues,
+                );
+            }
+        }
+        InboundSettings::Tproxy { network } => {
+            if let Some(net) = network
+                && !matches!(net.as_str(), "tcp" | "udp" | "all")
+            {
+                issues.push(ValidationIssue::new(
+                    format!("{prefix}.network"),
+                    format!("unsupported tproxy network '{net}' (expected 'tcp', 'udp', or 'all')"),
+                ));
+            }
+        }
+        InboundSettings::Redirect => {}
+        InboundSettings::Tailscale { control_url, .. } => {
+            if let Some(url) = control_url
+                && url.trim().is_empty()
+            {
+                issues.push(ValidationIssue::new(
+                    format!("{prefix}.control_url"),
+                    "Tailscale control_url must not be empty when set",
+                ));
+            }
+        }
+        InboundSettings::Masque { tls } | InboundSettings::Hysteria1 { tls, .. } => {
+            validate_tls_server(&format!("{prefix}.tls"), tls, issues);
+        }
+        InboundSettings::Naive { users, tls } => {
+            for (u_idx, user) in users.iter().enumerate() {
+                validate_non_empty(
+                    format!("{prefix}.users[{u_idx}].username"),
+                    &user.username,
+                    "username",
+                    issues,
+                );
+                validate_non_empty_secret(
+                    &format!("{prefix}.users[{u_idx}]"),
+                    "password",
+                    &user.password,
+                    "password",
+                    issues,
+                );
+            }
+            validate_tls_server(&format!("{prefix}.tls"), tls, issues);
+        }
+        InboundSettings::ShadowTls {
+            version,
+            handshake_server,
+            handshake_port,
+            ..
+        } => {
+            if !(1..=3).contains(version) {
+                issues.push(ValidationIssue::new(
+                    format!("{prefix}.version"),
+                    "ShadowTLS version must be within 1..=3",
+                ));
+            }
+            validate_non_empty(
+                format!("{prefix}.handshake_server"),
+                handshake_server,
+                "ShadowTLS handshake_server",
+                issues,
+            );
+            if *handshake_port == 0 {
+                issues.push(ValidationIssue::new(
+                    format!("{prefix}.handshake_port"),
+                    "ShadowTLS handshake_port must be greater than 0",
+                ));
+            }
+        }
+        InboundSettings::Mieru {
+            username,
+            password,
+            mtu,
+        } => {
+            validate_non_empty(format!("{prefix}.username"), username, "Mieru username", issues);
+            validate_non_empty_secret(prefix, "password", password, "Mieru password", issues);
+            if *mtu < 576 {
+                issues.push(ValidationIssue::new(
+                    format!("{prefix}.mtu"),
+                    "Mieru MTU must be at least 576 bytes",
+                ));
+            }
+        }
         InboundSettings::Vmess { users, tls, .. } => {
             validate_non_empty_users(prefix, "VMess", users.len(), issues);
             for (idx, u) in users.iter().enumerate() {
@@ -192,9 +285,7 @@ fn validate_inbound_settings(
                     issues,
                 );
             }
-            if let Some(tls_cfg) = tls {
-                validate_tls_server(prefix, tls_cfg, issues);
-            }
+            validate_opt_tls(prefix, tls.as_ref(), issues);
         }
         InboundSettings::WireGuard { private_key, .. } => {
             if private_key.is_empty() {
@@ -442,6 +533,36 @@ fn validate_outbounds(config: &Config, issues: &mut Vec<ValidationIssue>) -> Has
     tags
 }
 
+fn validate_opt_tls_client(
+    prefix: &str,
+    tls: Option<&crate::schema::TlsClientConfig>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let Some(cfg) = tls else {
+        return;
+    };
+    if !cfg.enabled {
+        return;
+    }
+    if let Some(reality) = &cfg.reality
+        && reality.enabled
+        && reality.public_key.trim().is_empty()
+    {
+        issues.push(ValidationIssue::new(
+            format!("{prefix}.tls.reality.public_key"),
+            "REALITY public_key must not be empty when REALITY is enabled",
+        ));
+    }
+    for (idx, proto) in cfg.alpn.iter().enumerate() {
+        if proto.trim().is_empty() {
+            issues.push(ValidationIssue::new(
+                format!("{prefix}.tls.alpn[{idx}]"),
+                "TLS ALPN entry must not be empty",
+            ));
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn validate_outbound_settings(
     prefix: &str,
@@ -453,43 +574,50 @@ fn validate_outbound_settings(
             server,
             server_port,
             uuid,
+            tls,
             ..
         }
         | OutboundSettings::Vmess {
             server,
             server_port,
             uuid,
+            tls,
             ..
         }
         | OutboundSettings::Tuic {
             server,
             server_port,
             uuid,
+            tls,
             ..
         } => {
             validate_remote_endpoint(prefix, server, *server_port, issues);
             validate_uuid(&format!("{prefix}.uuid"), uuid.expose(), issues);
+            validate_opt_tls_client(prefix, tls.as_ref(), issues);
         }
         OutboundSettings::Trojan {
             server,
             server_port,
             password,
+            tls,
             ..
         }
         | OutboundSettings::Hysteria2 {
             server,
             server_port,
             password,
+            tls,
             ..
         }
         | OutboundSettings::AnyTls {
             server,
             server_port,
             password,
-            ..
+            tls,
         } => {
             validate_remote_endpoint(prefix, server, *server_port, issues);
             validate_non_empty_secret(prefix, "password", password, "password", issues);
+            validate_opt_tls_client(prefix, tls.as_ref(), issues);
         }
         OutboundSettings::Shadowsocks {
             server,
@@ -501,12 +629,16 @@ fn validate_outbound_settings(
             validate_non_empty(format!("{prefix}.method"), method, "cipher method", issues);
             validate_non_empty_secret(prefix, "password", password, "password/PSK", issues);
         }
-        OutboundSettings::Socks {
+        OutboundSettings::Http {
             server,
             server_port,
+            tls,
             ..
+        } => {
+            validate_remote_endpoint(prefix, server, *server_port, issues);
+            validate_opt_tls_client(prefix, tls.as_ref(), issues);
         }
-        | OutboundSettings::Http {
+        OutboundSettings::Socks {
             server,
             server_port,
             ..
@@ -733,64 +865,140 @@ fn validate_route(
     }
 
     for (idx, rule) in config.route.rules.iter().enumerate() {
-        let prefix = format!("route.rules[{idx}]");
-
-        let is_reject = matches!(
-            rule.action,
-            crate::schema::RuleAction::Reject | crate::schema::RuleAction::RejectDrop
+        validate_route_rule(
+            &format!("route.rules[{idx}]"),
+            rule,
+            config,
+            inbound_tags,
+            outbound_tags,
+            rule_set_tags,
+            issues,
         );
-        if let Some(sub) = &rule.sub_rule {
-            if !config.route.sub_rules.contains_key(sub) {
-                issues.push(ValidationIssue::new(
-                    format!("{prefix}.sub_rule"),
-                    format!("dangling sub_rule reference '{sub}'"),
-                ));
-            }
-        } else if !is_reject && !outbound_tags.contains(&rule.outbound) {
+    }
+
+    for (sub_name, sub_rules) in &config.route.sub_rules {
+        if sub_name.trim().is_empty() {
             issues.push(ValidationIssue::new(
-                format!("{prefix}.outbound"),
-                format!("dangling outbound reference '{}'", rule.outbound),
+                "route.sub_rules",
+                "sub_rule name must not be empty",
             ));
         }
-
-        for (i_idx, in_tag) in rule.inbound.iter().enumerate() {
-            if !inbound_tags.contains(in_tag) {
-                issues.push(ValidationIssue::new(
-                    format!("{prefix}.inbound[{i_idx}]"),
-                    format!("dangling inbound reference '{in_tag}'"),
-                ));
-            }
+        for (idx, rule) in sub_rules.iter().enumerate() {
+            validate_route_rule(
+                &format!("route.sub_rules.{sub_name}[{idx}]"),
+                rule,
+                config,
+                inbound_tags,
+                outbound_tags,
+                rule_set_tags,
+                issues,
+            );
         }
+    }
 
-        for (n_idx, net) in rule.network.iter().enumerate() {
-            if !matches!(net.as_str(), "tcp" | "udp") {
-                issues.push(ValidationIssue::new(
-                    format!("{prefix}.network[{n_idx}]"),
-                    format!("unsupported network '{net}' (expected 'tcp' or 'udp')"),
-                ));
-            }
+    let mut sub_state: HashMap<&str, u8> = HashMap::new();
+    for name in config.route.sub_rules.keys() {
+        detect_sub_rule_cycle(name.as_str(), config, &mut sub_state, issues);
+    }
+}
+
+fn validate_route_rule(
+    prefix: &str,
+    rule: &crate::schema::RouteRuleConfig,
+    config: &Config,
+    inbound_tags: &HashSet<String>,
+    outbound_tags: &HashSet<String>,
+    rule_set_tags: &HashSet<String>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let outbound_optional = matches!(
+        rule.action,
+        crate::schema::RuleAction::Reject
+            | crate::schema::RuleAction::RejectDrop
+            | crate::schema::RuleAction::Sniff
+            | crate::schema::RuleAction::Resolve
+    );
+    if let Some(sub) = &rule.sub_rule {
+        if !config.route.sub_rules.contains_key(sub) {
+            issues.push(ValidationIssue::new(
+                format!("{prefix}.sub_rule"),
+                format!("dangling sub_rule reference '{sub}'"),
+            ));
         }
+    } else if !outbound_optional && !outbound_tags.contains(&rule.outbound) {
+        issues.push(ValidationIssue::new(
+            format!("{prefix}.outbound"),
+            format!("dangling outbound reference '{}'", rule.outbound),
+        ));
+    }
 
-        for (rs_idx, rs_tag) in rule.rule_set.iter().enumerate() {
-            if !rule_set_tags.contains(rs_tag) {
-                issues.push(ValidationIssue::new(
-                    format!("{prefix}.rule_set[{rs_idx}]"),
-                    format!("dangling rule_set reference '{rs_tag}'"),
-                ));
-            }
+    for (i_idx, in_tag) in rule.inbound.iter().enumerate() {
+        if !inbound_tags.contains(in_tag) {
+            issues.push(ValidationIssue::new(
+                format!("{prefix}.inbound[{i_idx}]"),
+                format!("dangling inbound reference '{in_tag}'"),
+            ));
         }
+    }
 
-        for (p_idx, range) in rule.port_range.iter().enumerate() {
-            if !is_valid_port_range(range) {
-                issues.push(ValidationIssue::new(
-                    format!("{prefix}.port_range[{p_idx}]"),
-                    format!(
-                        "invalid port_range '{range}' (expected 'start:end' with start <= end)"
-                    ),
-                ));
+    for (n_idx, net) in rule.network.iter().enumerate() {
+        if !matches!(net.as_str(), "tcp" | "udp") {
+            issues.push(ValidationIssue::new(
+                format!("{prefix}.network[{n_idx}]"),
+                format!("unsupported network '{net}' (expected 'tcp' or 'udp')"),
+            ));
+        }
+    }
+
+    for (rs_idx, rs_tag) in rule.rule_set.iter().enumerate() {
+        if !rule_set_tags.contains(rs_tag) {
+            issues.push(ValidationIssue::new(
+                format!("{prefix}.rule_set[{rs_idx}]"),
+                format!("dangling rule_set reference '{rs_tag}'"),
+            ));
+        }
+    }
+
+    for (p_idx, range) in rule.port_range.iter().enumerate() {
+        if !is_valid_port_range(range) {
+            issues.push(ValidationIssue::new(
+                format!("{prefix}.port_range[{p_idx}]"),
+                format!(
+                    "invalid port_range '{range}' (expected 'start:end' with start <= end)"
+                ),
+            ));
+        }
+    }
+}
+
+fn detect_sub_rule_cycle<'a>(
+    name: &'a str,
+    config: &'a Config,
+    state: &mut HashMap<&'a str, u8>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    match state.get(name).copied() {
+        Some(2) => return,
+        Some(1) => {
+            issues.push(ValidationIssue::new(
+                format!("route.sub_rules.{name}"),
+                format!("sub_rule cycle detected involving '{name}'"),
+            ));
+            return;
+        }
+        _ => {}
+    }
+    state.insert(name, 1);
+    if let Some(rules) = config.route.sub_rules.get(name) {
+        for r in rules {
+            if let Some(target) = &r.sub_rule
+                && config.route.sub_rules.contains_key(target.as_str())
+            {
+                detect_sub_rule_cycle(target.as_str(), config, state, issues);
             }
         }
     }
+    state.insert(name, 2);
 }
 
 fn validate_dns(
@@ -902,6 +1110,150 @@ fn validate_api(config: &Config, issues: &mut Vec<ValidationIssue>) {
     }
 }
 
+fn validate_log(config: &Config, issues: &mut Vec<ValidationIssue>) {
+    if let Some(output) = &config.log.output
+        && output.as_os_str().is_empty()
+    {
+        issues.push(ValidationIssue::new(
+            "log.output",
+            "log output path must not be empty when set",
+        ));
+    }
+}
+
+fn validate_reverse(config: &Config, issues: &mut Vec<ValidationIssue>) {
+    let Some(reverse) = &config.reverse else {
+        return;
+    };
+    let mut bridge_tags = HashSet::new();
+    for (idx, b) in reverse.bridges.iter().enumerate() {
+        let prefix = format!("reverse.bridges[{idx}]");
+        if b.tag.trim().is_empty() {
+            issues.push(ValidationIssue::new(
+                format!("{prefix}.tag"),
+                "reverse bridge tag must not be empty",
+            ));
+        } else if !bridge_tags.insert(b.tag.as_str()) {
+            issues.push(ValidationIssue::new(
+                format!("{prefix}.tag"),
+                format!("duplicate reverse bridge tag '{}'", b.tag),
+            ));
+        }
+        validate_non_empty(format!("{prefix}.domain"), &b.domain, "reverse bridge domain", issues);
+    }
+    let mut portal_tags = HashSet::new();
+    for (idx, p) in reverse.portals.iter().enumerate() {
+        let prefix = format!("reverse.portals[{idx}]");
+        if p.tag.trim().is_empty() {
+            issues.push(ValidationIssue::new(
+                format!("{prefix}.tag"),
+                "reverse portal tag must not be empty",
+            ));
+        } else if !portal_tags.insert(p.tag.as_str()) {
+            issues.push(ValidationIssue::new(
+                format!("{prefix}.tag"),
+                format!("duplicate reverse portal tag '{}'", p.tag),
+            ));
+        }
+        validate_non_empty(format!("{prefix}.domain"), &p.domain, "reverse portal domain", issues);
+    }
+}
+
+fn validate_policy(config: &Config, issues: &mut Vec<ValidationIssue>) {
+    let Some(policy) = &config.policy else {
+        return;
+    };
+    for (level, cfg) in &policy.levels {
+        let prefix = format!("policy.levels.{level}");
+        if cfg.handshake_secs == Some(0) {
+            issues.push(ValidationIssue::new(
+                format!("{prefix}.handshake_secs"),
+                "handshake_secs must be greater than 0",
+            ));
+        }
+        if cfg.conn_idle_secs == Some(0) {
+            issues.push(ValidationIssue::new(
+                format!("{prefix}.conn_idle_secs"),
+                "conn_idle_secs must be greater than 0",
+            ));
+        }
+        if cfg.buffer_size_kb == Some(0) {
+            issues.push(ValidationIssue::new(
+                format!("{prefix}.buffer_size_kb"),
+                "buffer_size_kb must be greater than 0",
+            ));
+        }
+    }
+}
+
+fn validate_services(config: &Config, issues: &mut Vec<ValidationIssue>) {
+    for (idx, svc) in config.services.iter().enumerate() {
+        let prefix = format!("services[{idx}]");
+        match svc {
+            crate::schema::ServiceConfig::Derp {
+                tag,
+                listen,
+                listen_port,
+                tls,
+                ..
+            } => {
+                validate_non_empty(format!("{prefix}.tag"), tag, "DERP tag", issues);
+                if listen.parse::<IpAddr>().is_err() {
+                    issues.push(ValidationIssue::new(
+                        format!("{prefix}.listen"),
+                        format!("invalid DERP listen IP '{listen}'"),
+                    ));
+                }
+                if *listen_port == 0 {
+                    issues.push(ValidationIssue::new(
+                        format!("{prefix}.listen_port"),
+                        "DERP listen_port must be greater than 0",
+                    ));
+                }
+                validate_opt_tls(&prefix, tls.as_ref(), issues);
+            }
+            crate::schema::ServiceConfig::Ntp {
+                server,
+                server_port,
+                interval_secs,
+            } => {
+                validate_remote_endpoint(&prefix, server, *server_port, issues);
+                if *interval_secs == 0 {
+                    issues.push(ValidationIssue::new(
+                        format!("{prefix}.interval_secs"),
+                        "NTP interval_secs must be greater than 0",
+                    ));
+                }
+            }
+            crate::schema::ServiceConfig::Resolved { interface, .. } => {
+                validate_non_empty(
+                    format!("{prefix}.interface"),
+                    interface,
+                    "resolved interface",
+                    issues,
+                );
+            }
+            crate::schema::ServiceConfig::SsmApi {
+                listen,
+                listen_port,
+            } => {
+                if listen.parse::<IpAddr>().is_err() {
+                    issues.push(ValidationIssue::new(
+                        format!("{prefix}.listen"),
+                        format!("invalid SSM API listen IP '{listen}'"),
+                    ));
+                }
+                if *listen_port == 0 {
+                    issues.push(ValidationIssue::new(
+                        format!("{prefix}.listen_port"),
+                        "SSM API listen_port must be greater than 0",
+                    ));
+                }
+            }
+        }
+    }
+}
+
 fn validate_experimental(config: &Config, issues: &mut Vec<ValidationIssue>) {
     let exp = &config.experimental;
     if exp.handshake_timeout_secs == 0 {
@@ -930,6 +1282,25 @@ fn validate_experimental(config: &Config, issues: &mut Vec<ValidationIssue>) {
             format!(
                 "max_connections_per_user ({per_user}) cannot exceed max_connections ({global})"
             ),
+        ));
+    }
+    if let Some(cache_file) = &exp.cache_file
+        && cache_file.enabled
+        && let Some(path) = &cache_file.path
+        && path.as_os_str().is_empty()
+    {
+        issues.push(ValidationIssue::new(
+            "experimental.cache_file.path",
+            "cache_file path must not be empty when set",
+        ));
+    }
+    if let Some(v2api) = &exp.v2ray_api
+        && let Some(listen) = &v2api.listen
+        && listen.parse::<SocketAddr>().is_err()
+    {
+        issues.push(ValidationIssue::new(
+            "experimental.v2ray_api.listen",
+            format!("invalid socket address '{listen}' (expected 'ip:port')"),
         ));
     }
 }

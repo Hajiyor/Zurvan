@@ -19,6 +19,12 @@ pub enum KtlsDirection {
     Rx,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KtlsVersion {
+    Tls12,
+    Tls13,
+}
+
 pub fn probe_ktls_support() -> KtlsCapabilities {
     #[cfg(target_os = "linux")]
     {
@@ -110,6 +116,8 @@ const TLS_TX: libc::c_int = 1;
 #[cfg(target_os = "linux")]
 const TLS_RX: libc::c_int = 2;
 #[cfg(target_os = "linux")]
+const TLS_1_2_VERSION: u16 = 0x0303;
+#[cfg(target_os = "linux")]
 const TLS_1_3_VERSION: u16 = 0x0304;
 #[cfg(target_os = "linux")]
 const TLS_CIPHER_AES_GCM_128: u16 = 51;
@@ -166,6 +174,34 @@ pub fn install_ktls_keys(
     salt: &[u8],
     rec_seq: u64,
 ) -> io::Result<()> {
+    install_ktls_keys_versioned(
+        fd,
+        KtlsVersion::Tls13,
+        direction,
+        cipher,
+        key,
+        iv,
+        salt,
+        rec_seq,
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code, clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn install_ktls_keys_versioned(
+    fd: std::os::unix::io::RawFd,
+    version: KtlsVersion,
+    direction: KtlsDirection,
+    cipher: KtlsCipher,
+    key: &[u8],
+    iv: &[u8],
+    salt: &[u8],
+    rec_seq: u64,
+) -> io::Result<()> {
+    let tls_version = match version {
+        KtlsVersion::Tls12 => TLS_1_2_VERSION,
+        KtlsVersion::Tls13 => TLS_1_3_VERSION,
+    };
     let opt = match direction {
         KtlsDirection::Tx => TLS_TX,
         KtlsDirection::Rx => TLS_RX,
@@ -182,7 +218,7 @@ pub fn install_ktls_keys(
             }
             let mut info = Tls12CryptoInfoAesGcm128 {
                 info: TlsCryptoInfo {
-                    version: TLS_1_3_VERSION,
+                    version: tls_version,
                     cipher_type: TLS_CIPHER_AES_GCM_128,
                 },
                 iv: [0; 8],
@@ -212,7 +248,7 @@ pub fn install_ktls_keys(
             }
             let mut info = Tls12CryptoInfoAesGcm256 {
                 info: TlsCryptoInfo {
-                    version: TLS_1_3_VERSION,
+                    version: tls_version,
                     cipher_type: TLS_CIPHER_AES_GCM_256,
                 },
                 iv: [0; 8],
@@ -234,15 +270,15 @@ pub fn install_ktls_keys(
             }
         }
         KtlsCipher::ChaCha20Poly1305 => {
-            if key.len() != 32 || iv.len() != 12 {
+            if key.len() != 32 || iv.len() != 12 || !salt.is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "ChaCha20-Poly1305 kTLS requires 32B key, 12B iv",
+                    "ChaCha20-Poly1305 kTLS requires 32B key, 12B iv, 0B salt",
                 ));
             }
             let mut info = Tls12CryptoInfoChaCha20Poly1305 {
                 info: TlsCryptoInfo {
-                    version: TLS_1_3_VERSION,
+                    version: tls_version,
                     cipher_type: TLS_CIPHER_CHACHA20_POLY1305,
                 },
                 iv: [0; 12],

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{debug, info};
 use zurvan_common::{Address, BoxFuture, Inbound, Network, Result, SessionMeta};
 
 use crate::inbound::SessionHandler;
@@ -54,21 +54,23 @@ impl Inbound for RedirectInbound {
                     () = cancel.cancelled() => break,
                     res = listener.accept() => {
                         let (tcp, peer) = res?;
-                        let local_dst = tcp
-                            .local_addr()
-                            .map(Address::from_socket_addr)
-                            .ok();
+                        let orig_dst = zurvan_net::get_original_dst(&tcp)
+                            .ok()
+                            .map(Address::from_socket_addr);
                         let dest = self
                             .config
                             .fallback_dest
                             .clone()
-                            .or(local_dst)
+                            .or(orig_dst)
                             .unwrap_or_else(|| Address::from_socket_addr(self.config.bind_addr));
                         let handler = Arc::clone(&self.handler);
                         let conn_cancel = cancel.child_token();
-                        let meta = SessionMeta::new(Network::Tcp, peer, dest, self.config.tag.as_str());
+                        let tag = self.config.tag.clone();
+                        let meta = SessionMeta::new(Network::Tcp, peer, dest, tag.as_str());
                         tokio::spawn(async move {
-                            let _ = handler.handle_tcp(meta, Box::new(tcp), conn_cancel).await;
+                            if let Err(err) = handler.handle_tcp(meta, Box::new(tcp), conn_cancel).await {
+                                debug!(tag = %tag, %peer, error = %err, "Redirect session ended");
+                            }
                         });
                     }
                 }

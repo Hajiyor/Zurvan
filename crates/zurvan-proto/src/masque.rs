@@ -5,7 +5,7 @@ use std::time::Duration;
 use bytes::{BufMut, Bytes, BytesMut};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{debug, info};
 use zurvan_common::{
     Address, BoxFuture, BoxedPacketConn, BoxedStream, Inbound, Network, Outbound, PacketConn,
     Result, SessionMeta, ZurvanError,
@@ -380,7 +380,7 @@ impl MasqueOutbound {
         })?
         .map_err(|e| ZurvanError::Protocol(format!("MASQUE QUIC handshake: {e}")))?;
 
-        let (mut send, _recv) = conn
+        let (mut send, mut recv) = conn
             .open_bi()
             .await
             .map_err(|e| ZurvanError::Protocol(format!("MASQUE control stream: {e}")))?;
@@ -392,6 +392,21 @@ impl MasqueOutbound {
         send.write_all(&assign_req)
             .await
             .map_err(|e| ZurvanError::Protocol(format!("MASQUE capsule write: {e}")))?;
+        let mut resp_buf = vec![0_u8; 256];
+        let n = tokio::time::timeout(self.config.connect_timeout, recv.read(&mut resp_buf))
+            .await
+            .map_err(|_| ZurvanError::Timeout {
+                operation: "masque_address_assign",
+                duration: self.config.connect_timeout,
+            })?
+            .map_err(|e| ZurvanError::Protocol(format!("MASQUE capsule read: {e}")))?
+            .ok_or(ZurvanError::Closed("MASQUE server closed control stream"))?;
+        let (capsule, _) = decode_masque_capsule(&resp_buf[..n])?;
+        if !matches!(capsule, MasqueCapsule::AddressAssign { .. }) {
+            return Err(ZurvanError::Protocol(format!(
+                "expected MASQUE AddressAssign capsule, got {capsule:?}"
+            )));
+        }
         *guard = Some(conn.clone());
         drop(guard);
         Ok(conn)
@@ -445,14 +460,58 @@ impl Outbound for MasqueOutbound {
     fn dial_tcp<'a>(&'a self, meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedStream>> {
         Box::pin(async move {
             let conn = self.get_or_connect().await?;
-            let (mut send, recv) = conn
+            let (mut send, mut recv) = conn
                 .open_bi()
                 .await
                 .map_err(|e| ZurvanError::Protocol(format!("MASQUE CONNECT stream: {e}")))?;
-            let target_line = format!("CONNECT {} HTTP/3\r\n\r\n", meta.destination);
+            let uri_hdr = if self.config.uri_template.is_empty() {
+                "/.well-known/masque/ip/*/*/".to_owned()
+            } else {
+                self.config.uri_template.clone()
+            };
+            let target_line = format!(
+                "CONNECT {} HTTP/3\r\nX-Masque-Uri-Template: {uri_hdr}\r\nX-Masque-Mtu: {}\r\n\r\n",
+                meta.destination, self.config.mtu
+            );
             send.write_all(target_line.as_bytes())
                 .await
                 .map_err(|e| ZurvanError::Protocol(format!("MASQUE CONNECT write: {e}")))?;
+            let mut resp_buf = Vec::with_capacity(128);
+            let mut byte = [0_u8; 1];
+            let mut got_end = false;
+            while resp_buf.len() < 4096 {
+                match recv
+                    .read(&mut byte)
+                    .await
+                    .map_err(|e| ZurvanError::Protocol(format!("MASQUE CONNECT response: {e}")))?
+                {
+                    Some(1) => {
+                        resp_buf.push(byte[0]);
+                        if resp_buf.ends_with(b"\r\n\r\n") {
+                            got_end = true;
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if !got_end {
+                return Err(ZurvanError::Protocol(
+                    "MASQUE CONNECT response truncated".into(),
+                ));
+            }
+            let status_line = String::from_utf8_lossy(&resp_buf);
+            let status = status_line
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            if !(200..300).contains(&status) {
+                return Err(ZurvanError::Protocol(format!(
+                    "MASQUE CONNECT rejected with status {status}"
+                )));
+            }
             Ok(Box::new(QuicBiStream::new(send, recv)) as BoxedStream)
         })
     }
@@ -592,8 +651,11 @@ impl Inbound for MasqueInbound {
                                         Address::from_socket_addr(stream.target_addr()),
                                         tcp_tag.as_str(),
                                     );
+                                    let ttag = tcp_tag.clone();
                                     tokio::spawn(async move {
-                                        let _ = h.handle_tcp(meta, Box::new(stream), c).await;
+                                        if let Err(err) = h.handle_tcp(meta, Box::new(stream), c).await {
+                                            debug!(tag = %ttag, error = %err, "MASQUE tun TCP session ended");
+                                        }
                                     });
                                 }
                             });
@@ -617,8 +679,80 @@ impl Inbound for MasqueInbound {
                                         target,
                                         session: Mutex::new(session),
                                     });
+                                    let utag = udp_tag.clone();
                                     tokio::spawn(async move {
-                                        let _ = h.handle_udp(meta, pkt_conn, c).await;
+                                        if let Err(err) = h.handle_udp(meta, pkt_conn, c).await {
+                                            debug!(tag = %utag, error = %err, "MASQUE tun UDP session ended");
+                                        }
+                                    });
+                                }
+                            });
+                            let bi_conn = conn.clone();
+                            let bi_handler = Arc::clone(&handler);
+                            let bi_tag = tag.clone();
+                            let bi_cancel = conn_cancel.clone();
+                            tokio::spawn(async move {
+                                while let Ok((mut send, mut recv)) = bi_conn.accept_bi().await {
+                                    let h = Arc::clone(&bi_handler);
+                                    let t = bi_tag.clone();
+                                    let c = bi_cancel.clone();
+                                    tokio::spawn(async move {
+                                        let mut head = vec![0_u8; 4096];
+                                        let Ok(Some(n)) = recv.read(&mut head).await else { return };
+                                        let slice = &head[..n];
+                                        if let Ok((capsule, _)) = decode_masque_capsule(slice) {
+                                            if let MasqueCapsule::AddressRequest {
+                                                request_id,
+                                                ip,
+                                                prefix_len,
+                                            } = capsule
+                                                && let Ok(reply) = encode_masque_capsule(
+                                                    &MasqueCapsule::AddressAssign {
+                                                        request_id,
+                                                        ip,
+                                                        prefix_len,
+                                                    },
+                                                )
+                                            {
+                                                let _ = send.write_all(&reply).await;
+                                            }
+                                            return;
+                                        }
+                                        let Some(sep) = slice.windows(4).position(|w| w == b"\r\n\r\n") else {
+                                            let _ = send.write_all(b"HTTP/3 400 Bad Request\r\n\r\n").await;
+                                            return;
+                                        };
+                                        let req_head = String::from_utf8_lossy(&slice[..sep]);
+                                        let mut parts = req_head.lines().next().unwrap_or_default().split_whitespace();
+                                        let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+                                            let _ = send.write_all(b"HTTP/3 400 Bad Request\r\n\r\n").await;
+                                            return;
+                                        };
+                                        if !method.eq_ignore_ascii_case("CONNECT") {
+                                            let _ = send.write_all(b"HTTP/3 405 Method Not Allowed\r\n\r\n").await;
+                                            return;
+                                        }
+                                        let Ok(dest) = target.parse::<Address>() else {
+                                            let _ = send.write_all(b"HTTP/3 400 Bad Request\r\n\r\n").await;
+                                            return;
+                                        };
+                                        if send.write_all(b"HTTP/3 200 OK\r\n\r\n").await.is_err() {
+                                            return;
+                                        }
+                                        let bi = QuicBiStream::new(send, recv);
+                                        let leftover = &slice[sep + 4..];
+                                        let stream: BoxedStream = if leftover.is_empty() {
+                                            Box::new(bi)
+                                        } else {
+                                            Box::new(crate::inbound::PrefixedStream::new(
+                                                leftover.to_vec(),
+                                                bi,
+                                            ))
+                                        };
+                                        let meta = SessionMeta::new(Network::Tcp, peer, dest, t.as_str());
+                                        if let Err(err) = h.handle_tcp(meta, stream, c).await {
+                                            debug!(tag = %t, %peer, error = %err, "MASQUE CONNECT session ended");
+                                        }
                                     });
                                 }
                             });

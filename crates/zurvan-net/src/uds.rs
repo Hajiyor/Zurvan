@@ -53,25 +53,33 @@ pub fn bind_uds_listener(addr: &UdsAddress) -> Result<tokio::net::UnixListener> 
             }
             Ok(listener)
         }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         UdsAddress::Abstract(name) => {
+            use std::os::unix::ffi::OsStrExt as _;
             let mut raw = Vec::with_capacity(1 + name.len());
             raw.push(0);
             raw.extend_from_slice(name.as_bytes());
             let os_path = std::ffi::OsStr::from_bytes(&raw);
             tokio::net::UnixListener::bind(os_path).map_err(ZurvanError::Io)
         }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         UdsAddress::PaddedAbstract(name) => {
+            use std::os::unix::ffi::OsStrExt as _;
             let mut raw = vec![0_u8; 108];
             let take = name.len().min(107);
             raw[1..=take].copy_from_slice(&name.as_bytes()[..take]);
             let os_path = std::ffi::OsStr::from_bytes(&raw);
             tokio::net::UnixListener::bind(os_path).map_err(ZurvanError::Io)
         }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        UdsAddress::Abstract(_) | UdsAddress::PaddedAbstract(_) => {
+            Err(ZurvanError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "abstract Unix domain sockets are only supported on Linux/Android",
+            )))
+        }
     }
 }
-
-#[cfg(unix)]
-use std::os::unix::ffi::OsStrExt as _;
 
 #[cfg(unix)]
 pub async fn connect_uds(addr: &UdsAddress) -> Result<tokio::net::UnixStream> {
@@ -79,7 +87,9 @@ pub async fn connect_uds(addr: &UdsAddress) -> Result<tokio::net::UnixStream> {
         UdsAddress::Path { path, .. } => {
             tokio::net::UnixStream::connect(path).await.map_err(ZurvanError::Io)
         }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         UdsAddress::Abstract(name) => {
+            use std::os::unix::ffi::OsStrExt as _;
             let mut raw = Vec::with_capacity(1 + name.len());
             raw.push(0);
             raw.extend_from_slice(name.as_bytes());
@@ -88,7 +98,9 @@ pub async fn connect_uds(addr: &UdsAddress) -> Result<tokio::net::UnixStream> {
                 .await
                 .map_err(ZurvanError::Io)
         }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         UdsAddress::PaddedAbstract(name) => {
+            use std::os::unix::ffi::OsStrExt as _;
             let mut raw = vec![0_u8; 108];
             let take = name.len().min(107);
             raw[1..=take].copy_from_slice(&name.as_bytes()[..take]);
@@ -96,6 +108,13 @@ pub async fn connect_uds(addr: &UdsAddress) -> Result<tokio::net::UnixStream> {
             tokio::net::UnixStream::connect(os_path)
                 .await
                 .map_err(ZurvanError::Io)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        UdsAddress::Abstract(_) | UdsAddress::PaddedAbstract(_) => {
+            Err(ZurvanError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "abstract Unix domain sockets are only supported on Linux/Android",
+            )))
         }
     }
 }

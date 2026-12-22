@@ -208,6 +208,7 @@ impl VmessOutbound {
                 let ws_cfg = WsConfig {
                     host: host.clone().unwrap_or_else(|| self.config.server.clone()),
                     path: path.clone(),
+                    use_tls: !matches!(self.config.security, VlessSecurity::None),
                     ..WsConfig::default()
                 };
                 Box::new(WsStream::connect(secured, &ws_cfg, &[]).await?)
@@ -730,6 +731,7 @@ impl<S: ProxyStream> VmessClientStream<S> {
         })
     }
 
+    #[cfg(test)]
     pub async fn read_all_for_test(&mut self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         self.read_to_end(&mut out).await.map_err(ZurvanError::Io)?;
@@ -911,9 +913,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VmessClientStream<S> {
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        Pin::new(&mut this.inner).poll_shutdown(cx)
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        std::task::ready!(self.as_mut().poll_flush(cx))?;
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
 
@@ -1106,6 +1108,48 @@ fn seal_vmess_resp_header(
     Ok(out)
 }
 
+const VMESS_AUTH_REPLAY_CAP: usize = 8192;
+
+struct VmessAuthReplayFilter {
+    seen: std::collections::HashSet<[u8; 16]>,
+    order: std::collections::VecDeque<([u8; 16], std::time::Instant)>,
+}
+
+impl VmessAuthReplayFilter {
+    fn new() -> Self {
+        Self {
+            seen: std::collections::HashSet::with_capacity(1024),
+            order: std::collections::VecDeque::with_capacity(1024),
+        }
+    }
+
+    fn check_and_insert(&mut self, auth_id: [u8; 16]) -> bool {
+        let now = std::time::Instant::now();
+        while let Some((old_id, ts)) = self.order.front() {
+            if now.saturating_duration_since(*ts) > Duration::from_secs(240)
+                || self.order.len() >= VMESS_AUTH_REPLAY_CAP
+            {
+                let old = *old_id;
+                self.order.pop_front();
+                self.seen.remove(&old);
+            } else {
+                break;
+            }
+        }
+        if !self.seen.insert(auth_id) {
+            return false;
+        }
+        self.order.push_back((auth_id, now));
+        true
+    }
+}
+
+fn global_vmess_auth_filter() -> &'static std::sync::Mutex<VmessAuthReplayFilter> {
+    static FILTER: std::sync::OnceLock<std::sync::Mutex<VmessAuthReplayFilter>> =
+        std::sync::OnceLock::new();
+    FILTER.get_or_init(|| std::sync::Mutex::new(VmessAuthReplayFilter::new()))
+}
+
 #[allow(clippy::too_many_lines)]
 pub async fn accept_vmess_aead(
     mut stream: BoxedStream,
@@ -1116,6 +1160,11 @@ pub async fn accept_vmess_aead(
         .read_exact(&mut auth_id)
         .await
         .map_err(ZurvanError::Io)?;
+    if let Ok(mut filter) = global_vmess_auth_filter().lock()
+        && !filter.check_and_insert(auth_id)
+    {
+        return Err(ZurvanError::Protocol("VMess AuthID replay detected".into()));
+    }
 
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1491,9 +1540,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VmessServerStream<S> {
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        Pin::new(&mut this.inner).poll_shutdown(cx)
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        std::task::ready!(self.as_mut().poll_flush(cx))?;
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
 

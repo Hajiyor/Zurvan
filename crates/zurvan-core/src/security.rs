@@ -75,11 +75,24 @@ impl AntiDosGuard {
             return None;
         }
 
-        let current = entry.active_conns.load(Ordering::Acquire);
-        if current >= self.config.max_conns_per_ip {
-            return None;
+        loop {
+            let current = entry.active_conns.load(Ordering::Acquire);
+            if current >= self.config.max_conns_per_ip {
+                return None;
+            }
+            if entry
+                .active_conns
+                .compare_exchange_weak(
+                    current,
+                    current + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                break;
+            }
         }
-        entry.active_conns.fetch_add(1, Ordering::AcqRel);
         entry.handshakes_in_window = entry.handshakes_in_window.saturating_add(1);
         drop(entry);
 

@@ -1,6 +1,9 @@
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +22,44 @@ use zurvan_crypto::{AeadAlgorithm, AeadCipher};
 use crate::ss2022::{Ss2022Cipher, decode_psk, derive_session_subkey};
 
 const MAX_SS_PAYLOAD_CHUNK: usize = 0x3FFF;
+const SS_REPLAY_FILTER_CAP: usize = 8192;
+const SS2022_MAX_TIME_DIFF_SECS: u64 = 30;
+
+struct SsSaltReplayFilter {
+    seen: HashSet<Vec<u8>>,
+    order: VecDeque<Vec<u8>>,
+    capacity: usize,
+}
+
+impl SsSaltReplayFilter {
+    fn new(capacity: usize) -> Self {
+        Self {
+            seen: HashSet::with_capacity(capacity.min(1024)),
+            order: VecDeque::with_capacity(capacity.min(1024)),
+            capacity,
+        }
+    }
+
+    fn check_and_insert(&mut self, salt: &[u8]) -> bool {
+        if self.seen.contains(salt) {
+            return false;
+        }
+        if self.order.len() >= self.capacity
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.seen.remove(&oldest);
+        }
+        let owned = salt.to_vec();
+        self.seen.insert(owned.clone());
+        self.order.push_back(owned);
+        true
+    }
+}
+
+fn global_salt_replay_filter() -> &'static Mutex<SsSaltReplayFilter> {
+    static FILTER: OnceLock<Mutex<SsSaltReplayFilter>> = OnceLock::new();
+    FILTER.get_or_init(|| Mutex::new(SsSaltReplayFilter::new(SS_REPLAY_FILTER_CAP)))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShadowsocksMethod {
@@ -321,44 +362,101 @@ impl Outbound for ShadowsocksOutbound {
 
     fn dial_udp<'a>(&'a self, _meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedPacketConn>> {
         Box::pin(async move {
-            let addrs = zurvan_net::resolve_host_cached(
-                &self.config.server,
-                self.config.server_port,
-                self.config.connect_timeout,
-            )
-            .await?;
-            let server_addr = addrs[0];
-            let bind_addr = if server_addr.is_ipv6() {
-                std::net::SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
+            let server_addr = if let Ok(ip) = self.config.server.parse::<IpAddr>() {
+                std::net::SocketAddr::new(ip, self.config.server_port)
             } else {
-                std::net::SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+                let addrs = zurvan_net::resolve_host_cached(
+                    &self.config.server,
+                    self.config.server_port,
+                    self.config.connect_timeout,
+                )
+                .await?;
+                addrs[0]
             };
-            let sock = zurvan_net::UdpSocketFactory::new(zurvan_net::UdpSocketOptions {
-                fwmark: zurvan_net::default_outbound_fwmark(),
-                ..zurvan_net::UdpSocketOptions::default()
-            })
-            .bind_tokio(bind_addr)?;
-            sock.connect(server_addr).await?;
+            let ss2022_codec = if let Some(c2022) = self.method.as_ss2022() {
+                Some(Arc::new(crate::ss2022::Ss2022Codec::new(
+                    c2022,
+                    self.master_key.clone(),
+                )?))
+            } else {
+                None
+            };
+            let udp_session_id = rand::random::<u64>();
+            let transport = if let Some(dialer) = &self.dialer {
+                let dest = if let Ok(ip) = self.config.server.parse::<IpAddr>() {
+                    Address::from_ip(ip, self.config.server_port)
+                } else {
+                    Address::from_domain(self.config.server.clone(), self.config.server_port)
+                };
+                let conn = tokio::time::timeout(self.config.connect_timeout, dialer.dial_udp(&dest))
+                    .await
+                    .map_err(|_| ZurvanError::Timeout {
+                        operation: "ss_detour_dial_udp",
+                        duration: self.config.connect_timeout,
+                    })??;
+                SsUdpTransport::Detour {
+                    conn,
+                    server: dest,
+                }
+            } else {
+                let bind_addr = if server_addr.is_ipv6() {
+                    std::net::SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
+                } else {
+                    std::net::SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+                };
+                let sock = zurvan_net::UdpSocketFactory::new(zurvan_net::UdpSocketOptions {
+                    fwmark: zurvan_net::default_outbound_fwmark(),
+                    ..zurvan_net::UdpSocketOptions::default()
+                })
+                .bind_tokio(bind_addr)?;
+                sock.connect(server_addr).await?;
+                SsUdpTransport::Direct(sock)
+            };
             Ok(Box::new(ShadowsocksUdpPacketConn {
-                socket: sock,
+                transport,
                 method: self.method,
                 master_key: self.master_key.clone(),
+                identity_psk: self.identity_psk.clone(),
+                ss2022_codec,
+                udp_session_id,
+                next_packet_id: AtomicU64::new(0),
             }) as BoxedPacketConn)
         })
     }
 }
 
+enum SsUdpTransport {
+    Direct(tokio::net::UdpSocket),
+    Detour {
+        conn: BoxedPacketConn,
+        server: Address,
+    },
+}
+
 struct ShadowsocksUdpPacketConn {
-    socket: tokio::net::UdpSocket,
+    transport: SsUdpTransport,
     method: ShadowsocksMethod,
     master_key: Vec<u8>,
+    identity_psk: Option<Vec<u8>>,
+    ss2022_codec: Option<Arc<crate::ss2022::Ss2022Codec>>,
+    udp_session_id: u64,
+    next_packet_id: AtomicU64,
 }
 
 impl zurvan_common::PacketConn for ShadowsocksUdpPacketConn {
     fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<(usize, Address)>> {
         Box::pin(async move {
             let mut raw = vec![0_u8; 65_535];
-            let n = self.socket.recv(&mut raw).await?;
+            let n = match &self.transport {
+                SsUdpTransport::Direct(sock) => sock.recv(&mut raw).await?,
+                SsUdpTransport::Detour { conn, .. } => conn.recv_from(&mut raw).await?.0,
+            };
+            if let Some(codec) = &self.ss2022_codec {
+                let (_sid, _pid, addr, payload) = codec.decode_udp_packet(&raw[..n])?;
+                let copy_len = payload.len().min(buf.len());
+                buf[..copy_len].copy_from_slice(&payload[..copy_len]);
+                return Ok((copy_len, addr));
+            }
             let salt_len = self.method.key_len();
             if n <= salt_len + 16 {
                 return Err(ZurvanError::Protocol(
@@ -366,11 +464,7 @@ impl zurvan_common::PacketConn for ShadowsocksUdpPacketConn {
                 ));
             }
             let salt = &raw[..salt_len];
-            let subkey = if let Some(c2022) = self.method.as_ss2022() {
-                derive_session_subkey(c2022, &self.master_key, salt)
-            } else {
-                derive_classic_subkey(&self.master_key, salt, salt_len)?
-            };
+            let subkey = derive_classic_subkey(&self.master_key, salt, salt_len)?;
             let cipher = AeadCipher::new(self.method.aead_alg(), &subkey)?;
             let mut plain = raw[salt_len..n].to_vec();
             cipher.decrypt_in_place(&[0_u8; 12], &[], &mut plain)?;
@@ -384,32 +478,50 @@ impl zurvan_common::PacketConn for ShadowsocksUdpPacketConn {
 
     fn send_to<'a>(&'a self, buf: &'a [u8], target: &'a Address) -> BoxFuture<'a, Result<usize>> {
         Box::pin(async move {
-            let salt_len = self.method.key_len();
-            let mut salt = vec![0_u8; salt_len];
-            rand::rngs::OsRng.fill_bytes(&mut salt);
-            let subkey = if let Some(c2022) = self.method.as_ss2022() {
-                derive_session_subkey(c2022, &self.master_key, &salt)
+            let wire = if let Some(codec) = &self.ss2022_codec {
+                let _ = &self.identity_psk;
+                let pkt_id = self.next_packet_id.fetch_add(1, Ordering::Relaxed);
+                codec.encode_udp_packet(self.udp_session_id, pkt_id, target, buf)?
             } else {
-                derive_classic_subkey(&self.master_key, &salt, salt_len)?
+                let salt_len = self.method.key_len();
+                let mut salt = vec![0_u8; salt_len];
+                rand::rngs::OsRng.fill_bytes(&mut salt);
+                let subkey = derive_classic_subkey(&self.master_key, &salt, salt_len)?;
+                let cipher = AeadCipher::new(self.method.aead_alg(), &subkey)?;
+                let mut plain = encode_ss_address(target)?;
+                plain.extend_from_slice(buf);
+                cipher.encrypt_in_place(&[0_u8; 12], &[], &mut plain)?;
+                let mut out = Vec::with_capacity(salt_len + plain.len());
+                out.extend_from_slice(&salt);
+                out.extend_from_slice(&plain);
+                out
             };
-            let cipher = AeadCipher::new(self.method.aead_alg(), &subkey)?;
-            let mut plain = encode_ss_address(target)?;
-            plain.extend_from_slice(buf);
-            cipher.encrypt_in_place(&[0_u8; 12], &[], &mut plain)?;
-            let mut wire = Vec::with_capacity(salt_len + plain.len());
-            wire.extend_from_slice(&salt);
-            wire.extend_from_slice(&plain);
-            self.socket.send(&wire).await?;
+            match &self.transport {
+                SsUdpTransport::Direct(sock) => {
+                    sock.send(&wire).await?;
+                }
+                SsUdpTransport::Detour { conn, server } => {
+                    conn.send_to(&wire, server).await?;
+                }
+            }
             Ok(buf.len())
         })
     }
 
     fn local_addr(&self) -> Result<std::net::SocketAddr> {
-        self.socket.local_addr().map_err(ZurvanError::Io)
+        match &self.transport {
+            SsUdpTransport::Direct(sock) => sock.local_addr().map_err(ZurvanError::Io),
+            SsUdpTransport::Detour { conn, .. } => conn.local_addr(),
+        }
     }
 
     fn close(&self) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            match &self.transport {
+                SsUdpTransport::Direct(_) => Ok(()),
+                SsUdpTransport::Detour { conn, .. } => conn.close().await,
+            }
+        })
     }
 }
 
@@ -554,6 +666,13 @@ impl<S: ProxyStream> ShadowsocksTcpStream<S> {
         let salt_len = method.key_len();
         let mut client_salt = vec![0_u8; salt_len];
         stream.read_exact(&mut client_salt).await?;
+        if let Ok(mut filter) = global_salt_replay_filter().lock()
+            && !filter.check_and_insert(&client_salt)
+        {
+            return Err(ZurvanError::Protocol(
+                "Shadowsocks salt replay detected".to_owned(),
+            ));
+        }
 
         let mut resp_salt = vec![0_u8; salt_len];
         rand::rngs::OsRng.fill_bytes(&mut resp_salt);
@@ -613,6 +732,18 @@ impl<S: ProxyStream> ShadowsocksTcpStream<S> {
                     "SS-2022 authentication failed for all users".to_owned(),
                 ));
             };
+            let req_ts = u64::from_be_bytes([
+                fixed[1], fixed[2], fixed[3], fixed[4], fixed[5], fixed[6], fixed[7], fixed[8],
+            ]);
+            let now_ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            if req_ts.abs_diff(now_ts) > SS2022_MAX_TIME_DIFF_SECS {
+                return Err(ZurvanError::Protocol(
+                    "SS-2022 request timestamp outside allowed window".to_owned(),
+                ));
+            }
             let write_subkey = method
                 .as_ss2022()
                 .map(|c2022| derive_session_subkey(c2022, &key, &resp_salt))
@@ -795,6 +926,20 @@ impl<S: AsyncRead + Unpin> AsyncRead for ShadowsocksTcpStream<S> {
                                         "invalid SS-2022 server response header",
                                     )));
                                 }
+                                let resp_ts = u64::from_be_bytes([
+                                    plain[1], plain[2], plain[3], plain[4], plain[5], plain[6],
+                                    plain[7], plain[8],
+                                ]);
+                                let now_ts = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_secs();
+                                if resp_ts.abs_diff(now_ts) > SS2022_MAX_TIME_DIFF_SECS {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "SS-2022 response timestamp outside allowed window",
+                                    )));
+                                }
                                 let init_len = usize::from(u16::from_be_bytes([
                                     plain[9 + salt_len],
                                     plain[10 + salt_len],
@@ -964,10 +1109,27 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ShadowsocksTcpStream<S> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let this = &mut *self;
+        while !this.wire_write_buf.is_empty() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.wire_write_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero flushing ShadowsocksTcpStream",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    let _ = this.wire_write_buf.split_to(n);
+                }
+            }
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        std::task::ready!(self.as_mut().poll_flush(cx))?;
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }

@@ -119,6 +119,14 @@ impl<S: ProxyStream> ProxyStream for PrefixedStream<S> {
             None
         }
     }
+
+    fn as_tcp_stream(&self) -> Option<&tokio::net::TcpStream> {
+        if self.prefix.is_empty() {
+            self.inner.as_tcp_stream()
+        } else {
+            None
+        }
+    }
 }
 
 pub trait SessionHandler: Send + Sync + 'static {

@@ -109,6 +109,137 @@ impl SysProxyCommand {
     }
 }
 
+fn escape_gsettings_single_quoted(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+fn read_command_stdout(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program).args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn build_gnome_restore_commands() -> Vec<SysProxyCommand> {
+    let mut cmds = Vec::new();
+    let mode = read_command_stdout("gsettings", &["get", "org.gnome.system.proxy", "mode"])
+        .map(|s| s.trim_matches('\'').to_owned());
+    if let Some(prev_mode) = mode.as_deref()
+        && !prev_mode.is_empty()
+        && prev_mode != "none"
+    {
+        for (schema, key) in [
+            ("org.gnome.system.proxy.http", "host"),
+            ("org.gnome.system.proxy.http", "port"),
+            ("org.gnome.system.proxy.https", "host"),
+            ("org.gnome.system.proxy.https", "port"),
+            ("org.gnome.system.proxy.socks", "host"),
+            ("org.gnome.system.proxy.socks", "port"),
+            ("org.gnome.system.proxy", "ignore-hosts"),
+        ] {
+            if let Some(val) = read_command_stdout("gsettings", &["get", schema, key]) {
+                cmds.push(SysProxyCommand::new(
+                    "gsettings",
+                    ["set", schema, key, &val],
+                ));
+            }
+        }
+        cmds.push(SysProxyCommand::new(
+            "gsettings",
+            ["set", "org.gnome.system.proxy", "mode", prev_mode],
+        ));
+    } else {
+        cmds.push(SysProxyCommand::new(
+            "gsettings",
+            ["set", "org.gnome.system.proxy", "mode", "none"],
+        ));
+    }
+    cmds
+}
+
+fn build_kde_restore_commands(plasma6: bool) -> Vec<SysProxyCommand> {
+    let read_bin = if plasma6 {
+        "kreadconfig6"
+    } else {
+        "kreadconfig5"
+    };
+    let write_bin = if plasma6 {
+        "kwriteconfig6"
+    } else {
+        "kwriteconfig5"
+    };
+    let prev_type = read_command_stdout(
+        read_bin,
+        &[
+            "--file",
+            "kioslaverc",
+            "--group",
+            "Proxy Settings",
+            "--key",
+            "ProxyType",
+        ],
+    );
+    let mut cmds = Vec::new();
+    if let Some(ptype) = prev_type.as_deref()
+        && !ptype.is_empty()
+        && ptype != "0"
+    {
+        for key in ["httpProxy", "httpsProxy", "socksProxy", "NoProxyFor"] {
+            if let Some(val) = read_command_stdout(
+                read_bin,
+                &[
+                    "--file",
+                    "kioslaverc",
+                    "--group",
+                    "Proxy Settings",
+                    "--key",
+                    key,
+                ],
+            ) {
+                cmds.push(SysProxyCommand::new(
+                    write_bin,
+                    [
+                        "--file",
+                        "kioslaverc",
+                        "--group",
+                        "Proxy Settings",
+                        "--key",
+                        key,
+                        &val,
+                    ],
+                ));
+            }
+        }
+        cmds.push(SysProxyCommand::new(
+            write_bin,
+            [
+                "--file",
+                "kioslaverc",
+                "--group",
+                "Proxy Settings",
+                "--key",
+                "ProxyType",
+                ptype,
+            ],
+        ));
+    } else {
+        cmds.push(SysProxyCommand::new(
+            write_bin,
+            [
+                "--file",
+                "kioslaverc",
+                "--group",
+                "Proxy Settings",
+                "--key",
+                "ProxyType",
+                "0",
+            ],
+        ));
+    }
+    cmds
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn build_system_proxy_plan(
     backend: SystemProxyBackend,
@@ -120,7 +251,7 @@ pub fn build_system_proxy_plan(
                 "[{}]",
                 cfg.bypass
                     .iter()
-                    .map(|b| format!("'{b}'"))
+                    .map(|b| format!("'{}'", escape_gsettings_single_quoted(b)))
                     .collect::<Vec<_>>()
                     .join(", ")
             );
@@ -270,7 +401,11 @@ pub fn build_system_proxy_plan(
             (enable, disable)
         }
         SystemProxyBackend::MacOs => {
-            let service = "Wi-Fi";
+            let detected = detect_macos_active_service().ok();
+            let service = detected.as_deref().unwrap_or("Wi-Fi");
+            if detected.is_none() {
+                debug!("falling back to default macOS network service 'Wi-Fi'");
+            }
             let enable = build_macos_enable_commands(service, cfg);
             let disable = vec![
                 SysProxyCommand::new("networksetup", ["-setwebproxystate", service, "off"]),
@@ -932,7 +1067,19 @@ impl SystemProxyGuard {
         }
 
         let exec: SysProxyExecutor = Arc::new(run_sysproxy_command);
-        let guard = Self::enable_with(backend, cfg, exec)?;
+        let guard = match backend {
+            SystemProxyBackend::Gnome => {
+                let (enable_cmds, _) = build_system_proxy_plan(backend, cfg);
+                let restore_cmds = build_gnome_restore_commands();
+                Self::apply_commands(backend, &enable_cmds, restore_cmds, exec)?
+            }
+            SystemProxyBackend::Kde { plasma6 } => {
+                let (enable_cmds, _) = build_system_proxy_plan(backend, cfg);
+                let restore_cmds = build_kde_restore_commands(plasma6);
+                Self::apply_commands(backend, &enable_cmds, restore_cmds, exec)?
+            }
+            _ => Self::enable_with(backend, cfg, exec)?,
+        };
         info!(
             ?backend,
             host = %cfg.host,
@@ -941,6 +1088,30 @@ impl SystemProxyGuard {
             "system proxy enabled"
         );
         Ok(guard)
+    }
+
+    fn apply_commands(
+        backend: SystemProxyBackend,
+        enable_cmds: &[SysProxyCommand],
+        restore_cmds: Vec<SysProxyCommand>,
+        executor: SysProxyExecutor,
+    ) -> Result<Self> {
+        for cmd in enable_cmds {
+            debug!(program = %cmd.program, args = ?cmd.args, "applying system proxy setting");
+            if let Err(err) = (executor)(cmd) {
+                warn!(error = %err, "system proxy setup failed; rolling back");
+                for rb in &restore_cmds {
+                    let _ = (executor)(rb);
+                }
+                return Err(err);
+            }
+        }
+        Ok(Self {
+            backend,
+            disable_cmds: Mutex::new(restore_cmds),
+            executor,
+            windows_restore: Mutex::new(None),
+        })
     }
 
     #[cfg(any(windows, test))]

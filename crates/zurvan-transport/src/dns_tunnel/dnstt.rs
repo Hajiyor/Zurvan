@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use dashmap::DashMap;
@@ -22,7 +22,9 @@ use crate::dns_tunnel::resolver::ResolverPool;
 use crate::mux::{MuxConfig, MuxSession, MuxStream};
 
 const NOIZ_MAGIC: u8 = 0x9d;
+const NOIZ_NONCE_LEN: usize = 8;
 const MAX_DNSTT_SESSIONS: usize = 1024;
+const DNSTT_SESSION_IDLE: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DnsttWireMode {
@@ -188,14 +190,19 @@ pub fn encode_upstream_frame(
             } else {
                 plain.push(0);
             }
-            let mask_seed: u8 = rng.r#gen();
-            let mut out = Vec::with_capacity(2 + plain.len());
+            let mut nonce = [0_u8; NOIZ_NONCE_LEN];
+            rng.fill_bytes(&mut nonce);
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"zurvan-noizdns-v1");
+            hasher.update(&nonce);
+            let mut xof = hasher.finalize_xof();
+            let mut ks = vec![0_u8; plain.len()];
+            xof.fill(&mut ks);
+            let mut out = Vec::with_capacity(1 + NOIZ_NONCE_LEN + plain.len());
             out.push(NOIZ_MAGIC);
-            out.push(mask_seed);
-            let mut ks = mask_seed;
-            for b in plain {
-                ks = ks.wrapping_mul(73).wrapping_add(41);
-                out.push(b ^ ks);
+            out.extend_from_slice(&nonce);
+            for (b, k) in plain.into_iter().zip(ks.into_iter()) {
+                out.push(b ^ k);
             }
             Ok(out)
         }
@@ -208,14 +215,20 @@ pub fn decode_upstream_frame(
     allow_auto_detect_noiz: bool,
 ) -> Result<(Vec<u8>, Vec<Bytes>)> {
     if (matches!(mode, DnsttWireMode::NoizDns { .. }) || allow_auto_detect_noiz)
-        && raw.len() >= 12
+        && raw.len() >= 1 + NOIZ_NONCE_LEN + 10
         && raw[0] == NOIZ_MAGIC
     {
-        let mut ks = raw[1];
-        let mut plain = Vec::with_capacity(raw.len() - 2);
-        for &b in &raw[2..] {
-            ks = ks.wrapping_mul(73).wrapping_add(41);
-            plain.push(b ^ ks);
+        let nonce = &raw[1..1 + NOIZ_NONCE_LEN];
+        let body = &raw[1 + NOIZ_NONCE_LEN..];
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"zurvan-noizdns-v1");
+        hasher.update(nonce);
+        let mut xof = hasher.finalize_xof();
+        let mut ks = vec![0_u8; body.len()];
+        xof.fill(&mut ks);
+        let mut plain = Vec::with_capacity(body.len());
+        for (&b, k) in body.iter().zip(ks.into_iter()) {
+            plain.push(b ^ k);
         }
         if plain.len() < 10 {
             return Err(ZurvanError::Protocol("truncated NoizDNS frame".into()));
@@ -386,7 +399,7 @@ impl DnsttClient {
                 dnstt_compat: false,
                 ..
             } => cid_len + 2,
-            DnsttWireMode::NoizDns { chaff_max, .. } => 12 + chaff_max.min(16),
+            DnsttWireMode::NoizDns { chaff_max, .. } => 1 + NOIZ_NONCE_LEN + 10 + chaff_max.min(16),
         };
         let kcp_mtu = max_up.saturating_sub(overhead).clamp(40, 200);
         let mut kcp_cfg = cfg.kcp;
@@ -494,6 +507,7 @@ struct ServerClientSession {
     kcp_in_tx: mpsc::Sender<Bytes>,
     down_queue: Arc<Mutex<VecDeque<Bytes>>>,
     cancel: CancellationToken,
+    last_activity: Mutex<Instant>,
 }
 
 pub struct DnsttServer {
@@ -536,17 +550,39 @@ impl DnsttServer {
 
     pub async fn handle_dns_query(&self, raw_query: &[u8]) -> Result<Vec<u8>> {
         let parsed = parse_dns_query(raw_query)?;
+        let rr_type = DnsRecordType::from_hickory(parsed.qtype)
+            .unwrap_or_else(|| self.cfg.mode.record_type());
+        if let DnsttWireMode::VayDns {
+            record_type,
+            dnstt_compat: false,
+            ..
+        } = self.cfg.mode
+            && rr_type != record_type
+        {
+            return Err(ZurvanError::Protocol(format!(
+                "VayDNS record type mismatch: expected {record_type:?}, got {rr_type:?}"
+            )));
+        }
         let decoded = decode_query_name(&parsed.qname, &self.cfg.domain)?;
         let (cid, packets) =
             decode_upstream_frame(self.cfg.mode, &decoded, self.cfg.auto_detect_noiz)?;
 
-        let session = self.get_or_create_session(cid)?;
+        self.evict_stale_sessions();
+        let session = if let Some(existing) = self.sessions.get(&cid) {
+            Arc::clone(existing.value())
+        } else {
+            if packets.is_empty() {
+                return build_dns_response(&parsed, rr_type, &self.cfg.domain, &[]);
+            }
+            self.get_or_create_session(cid)?
+        };
+        *session.last_activity.lock().await = Instant::now();
         for pkt in packets {
-            let _ = session.kcp_in_tx.try_send(pkt);
+            if let Err(err) = session.kcp_in_tx.try_send(pkt) {
+                tracing::warn!(error = %err, "dnstt kcp_in channel full or closed");
+            }
         }
 
-        let rr_type = DnsRecordType::from_hickory(parsed.qtype)
-            .unwrap_or_else(|| self.cfg.mode.record_type());
         let cap = match rr_type {
             DnsRecordType::Txt | DnsRecordType::Null => self.cfg.max_response_bytes.min(1100),
             DnsRecordType::A | DnsRecordType::Aaaa => self.cfg.max_response_bytes.min(220),
@@ -564,7 +600,7 @@ impl DnsttServer {
         {
             let mut q = session.down_queue.lock().await;
             while let Some(front) = q.front() {
-                if used + 2 + front.len() > cap && !to_send.is_empty() {
+                if used + 2 + front.len() > cap {
                     break;
                 }
                 if let Some(pkt) = q.pop_front() {
@@ -576,6 +612,20 @@ impl DnsttServer {
 
         let resp_payload = encode_downstream_packets(&to_send, cap);
         build_dns_response(&parsed, rr_type, &self.cfg.domain, &resp_payload)
+    }
+
+    fn evict_stale_sessions(&self) {
+        self.sessions.retain(|_, s| {
+            let expired = s
+                .last_activity
+                .try_lock()
+                .is_ok_and(|t| t.elapsed() >= DNSTT_SESSION_IDLE);
+            let alive = !s.cancel.is_cancelled() && !expired;
+            if !alive {
+                s.cancel.cancel();
+            }
+            alive
+        });
     }
 
     fn get_or_create_session(&self, cid: Vec<u8>) -> Result<Arc<ServerClientSession>> {
@@ -604,6 +654,8 @@ impl DnsttServer {
                         let mut q = dq_writer.lock().await;
                         if q.len() < 256 {
                             q.push_back(pkt);
+                        } else {
+                            tracing::warn!("dnstt downstream queue full; dropping packet");
                         }
                     }
                 }
@@ -661,6 +713,7 @@ impl DnsttServer {
             kcp_in_tx,
             down_queue,
             cancel: sess_cancel,
+            last_activity: Mutex::new(Instant::now()),
         });
         self.sessions.insert(cid, Arc::clone(&session));
         Ok(session)

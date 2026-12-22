@@ -67,6 +67,7 @@ struct ShadowTlsHandshakeInterceptor<S> {
     password: String,
     client_hello_done: bool,
     server_random: std::sync::Arc<std::sync::Mutex<Option<[u8; 32]>>>,
+    server_rx_buf: Vec<u8>,
     pending_write: BytesMut,
 }
 
@@ -83,11 +84,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncRead
         let res = Pin::new(&mut this.inner).poll_read(cx, buf);
         if let Poll::Ready(Ok(())) = &res {
             let newly_read = &buf.filled()[before..];
-            if let Ok(mut slot) = this.server_random.lock()
-                && slot.is_none()
-                && let Some(rand32) = extract_tls_server_hello_random(newly_read)
+            if !newly_read.is_empty()
+                && this.server_rx_buf.len() < 4096
+                && this.server_random.lock().ok().is_some_and(|g| g.is_none())
             {
-                *slot = Some(rand32);
+                let space = 4096 - this.server_rx_buf.len();
+                this.server_rx_buf
+                    .extend_from_slice(&newly_read[..newly_read.len().min(space)]);
+                if let Some(rand32) = extract_tls_server_hello_random(&this.server_rx_buf)
+                    && let Ok(mut slot) = this.server_random.lock()
+                {
+                    *slot = Some(rand32);
+                }
             }
         }
         res
@@ -230,6 +238,7 @@ pub struct ShadowTlsStream<S> {
     raw_read_buf: BytesMut,
     read_buf: BytesMut,
     write_buf: BytesMut,
+    pending_write_plain: usize,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ShadowTlsStream<S> {
@@ -240,6 +249,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ShadowTlsStream<S> {
             raw_read_buf: BytesMut::with_capacity(4096),
             read_buf: BytesMut::new(),
             write_buf: BytesMut::new(),
+            pending_write_plain: 0,
         }
     }
 
@@ -336,30 +346,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ShadowTlsStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if this.write_buf.is_empty() && !buf.is_empty() {
+        if this.write_buf.is_empty() {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
             let take = buf.len().min(SHADOWTLS_MAX_PAYLOAD);
             let rec = this
                 .hmac
                 .encode_record(&buf[..take])
                 .map_err(|e| io::Error::other(e.to_string()))?;
             this.write_buf.put_slice(&rec);
-            match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
-                Poll::Ready(Ok(n)) => {
-                    let _ = this.write_buf.split_to(n);
-                    return Poll::Ready(Ok(take));
-                }
-                Poll::Ready(Err(e)) => {
-                    this.write_buf.clear();
-                    return Poll::Ready(Err(e));
-                }
-                Poll::Pending => return Poll::Pending,
-            }
+            this.pending_write_plain = take;
         }
-        if !this.write_buf.is_empty() {
+        while !this.write_buf.is_empty() {
             let n = std::task::ready!(Pin::new(&mut this.inner).poll_write(cx, &this.write_buf))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "ShadowTLS write zero",
+                )));
+            }
             let _ = this.write_buf.split_to(n);
         }
-        Poll::Ready(Ok(0))
+        let written = this.pending_write_plain;
+        this.pending_write_plain = 0;
+        Poll::Ready(Ok(written))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -424,6 +435,12 @@ impl Outbound for ShadowTlsOutbound {
 
     fn dial_tcp<'a>(&'a self, _meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedStream>> {
         Box::pin(async move {
+            if !matches!(self.config.version, 2 | 3) {
+                return Err(ZurvanError::Protocol(format!(
+                    "unsupported ShadowTLS version: {} (expected 2 or 3)",
+                    self.config.version
+                )));
+            }
             let tcp = crate::dial_tcp_or_detour(
                 self.dialer.as_ref(),
                 &self.config.server,
@@ -437,6 +454,7 @@ impl Outbound for ShadowTlsOutbound {
                 password: self.config.password.clone(),
                 client_hello_done: false,
                 server_random: std::sync::Arc::clone(&server_random),
+                server_rx_buf: Vec::new(),
                 pending_write: BytesMut::new(),
             };
             let tls_client = TlsClient::new(TlsClientOptions {
@@ -444,13 +462,15 @@ impl Outbound for ShadowTlsOutbound {
                 ..TlsClientOptions::default()
             })?;
             let tls_stream = tls_client.connect(interceptor, &self.config.sni).await?;
+            let (interceptor, _conn) = tls_stream.0.into_inner();
+            let raw_tcp = interceptor.inner;
             let salt = server_random
                 .lock()
                 .ok()
                 .and_then(|g| *g)
                 .map_or_else(|| self.config.sni.as_bytes().to_vec(), |r| r.to_vec());
             let hmac = ShadowTlsHmac::new(&self.config.password, &salt);
-            Ok(Box::new(ShadowTlsStream::new(tls_stream, hmac)) as BoxedStream)
+            Ok(Box::new(ShadowTlsStream::new(raw_tcp, hmac)) as BoxedStream)
         })
     }
 
@@ -512,6 +532,26 @@ impl ShadowTlsInbound {
     }
 }
 
+async fn read_full_tls_record<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>> {
+    let mut hdr = [0_u8; 5];
+    reader.read_exact(&mut hdr).await.map_err(ZurvanError::Io)?;
+    let body_len = usize::from(u16::from_be_bytes([hdr[3], hdr[4]]));
+    if body_len > 65_535 {
+        return Err(ZurvanError::Protocol("TLS record exceeds limit".into()));
+    }
+    let mut rec = Vec::with_capacity(5 + body_len);
+    rec.extend_from_slice(&hdr);
+    if body_len > 0 {
+        let mut body = vec![0_u8; body_len];
+        reader
+            .read_exact(&mut body)
+            .await
+            .map_err(ZurvanError::Io)?;
+        rec.extend_from_slice(&body);
+    }
+    Ok(rec)
+}
+
 impl zurvan_common::Inbound for ShadowTlsInbound {
     fn tag(&self) -> &str {
         &self.config.tag
@@ -519,6 +559,12 @@ impl zurvan_common::Inbound for ShadowTlsInbound {
 
     fn start(&self, cancel: tokio_util::sync::CancellationToken) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
+            if !matches!(self.config.version, 2 | 3) {
+                return Err(ZurvanError::Protocol(format!(
+                    "unsupported ShadowTLS inbound version: {} (expected 2 or 3)",
+                    self.config.version
+                )));
+            }
             let listener = tokio::net::TcpListener::bind(self.config.bind_addr).await?;
             tracing::info!(
                 tag = %self.config.tag,
@@ -537,15 +583,10 @@ impl zurvan_common::Inbound for ShadowTlsInbound {
                         let handler = std::sync::Arc::clone(&self.handler);
                         let conn_cancel = cancel.child_token();
                         tokio::spawn(async move {
-                            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-                            let mut ch = vec![0_u8; 4096];
-                            let Ok(n) = client.read(&mut ch).await else { return };
-                            if n == 0 {
-                                return;
-                            }
-                            let matched_pw = users.iter().find_map(|e| {
-                                verify_shadowtls_client_hello_session_id(&ch[..n], e.value())
-                                    .then(|| e.value().clone())
+                            let Ok(ch) = read_full_tls_record(&mut client).await else { return };
+                            let matched_user = users.iter().find_map(|e| {
+                                verify_shadowtls_client_hello_session_id(&ch, e.value())
+                                    .then(|| (e.key().clone(), e.value().clone()))
                             });
                             let Ok(mut decoy) = zurvan_net::connect_tcp_host(
                                 &cfg.handshake_server,
@@ -556,19 +597,51 @@ impl zurvan_common::Inbound for ShadowTlsInbound {
                             else {
                                 return;
                             };
-                            if decoy.write_all(&ch[..n]).await.is_err() {
+                            if decoy.write_all(&ch).await.is_err() {
                                 return;
                             }
-                            if let Some(password) = matched_pw {
-                                let mut sh = vec![0_u8; 4096];
-                                let Ok(m) = decoy.read(&mut sh).await else { return };
-                                if m == 0 || client.write_all(&sh[..m]).await.is_err() {
-                                    return;
-                                }
-                                let salt = extract_tls_server_hello_random(&sh[..m])
+                            if let Some((user_id, password)) = matched_user {
+                                let mut server_random: Option<[u8; 32]> = None;
+                                let mut decoy_buf = Vec::new();
+                                let first_app_record: Vec<u8> = loop {
+                                    tokio::select! {
+                                        biased;
+                                        () = conn_cancel.cancelled() => return,
+                                        d_rec = read_full_tls_record(&mut decoy) => {
+                                            let Ok(rec) = d_rec else { return };
+                                            if server_random.is_none() {
+                                                if decoy_buf.len() < 4096 {
+                                                    let space = 4096 - decoy_buf.len();
+                                                    decoy_buf.extend_from_slice(&rec[..rec.len().min(space)]);
+                                                }
+                                                server_random = extract_tls_server_hello_random(&decoy_buf);
+                                            }
+                                            if client.write_all(&rec).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                        c_rec = read_full_tls_record(&mut client) => {
+                                            let Ok(rec) = c_rec else { return };
+                                            if rec[0] == TLS_RECORD_APP_DATA
+                                                && let Some(ref sr) = server_random
+                                            {
+                                                let candidate_hmac = ShadowTlsHmac::new(&password, sr);
+                                                if candidate_hmac.verify_record_body(&rec[5..]).is_ok() {
+                                                    break rec;
+                                                }
+                                            }
+                                            if decoy.write_all(&rec).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                };
+                                drop(decoy);
+                                let salt = server_random
                                     .map_or_else(|| cfg.handshake_server.as_bytes().to_vec(), |r| r.to_vec());
                                 let hmac = ShadowTlsHmac::new(&password, &salt);
-                                let wrapped = ShadowTlsStream::new(client, hmac);
+                                let prefixed = crate::inbound::PrefixedStream::new(first_app_record, client);
+                                let wrapped = ShadowTlsStream::new(prefixed, hmac);
                                 let dest = cfg.detour_target.unwrap_or_else(|| {
                                     zurvan_common::Address::from_domain(
                                         cfg.handshake_server.clone(),
@@ -580,8 +653,11 @@ impl zurvan_common::Inbound for ShadowTlsInbound {
                                     peer,
                                     dest,
                                     cfg.tag.as_str(),
-                                );
-                                let _ = handler.handle_tcp(meta, Box::new(wrapped), conn_cancel).await;
+                                )
+                                .with_user(user_id);
+                                if let Err(err) = handler.handle_tcp(meta, Box::new(wrapped), conn_cancel).await {
+                                    tracing::debug!(tag = %cfg.tag, %peer, error = %err, "ShadowTLS session ended");
+                                }
                             } else {
                                 let _ = tokio::io::copy_bidirectional(&mut client, &mut decoy).await;
                             }

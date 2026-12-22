@@ -11,10 +11,18 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use rand::seq::SliceRandom;
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::ServerCertVerifier as _;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{RootCertStore, SignatureScheme};
 use sha2::{Digest, Sha256, Sha384};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use zurvan_common::{ProxyStream, Result, ZurvanError};
 use zurvan_crypto::{AeadAlgorithm, AeadCipher, MlKem768Keypair, X25519Keypair, constant_time_eq};
+
+use crate::core::pq_crypto_provider;
+use crate::fingerprint::BrowserProfile;
+use crate::reality::REALITY_PROTO_VERSION;
 
 const TLS_RECORD_CHANGE_CIPHER_SPEC: u8 = 0x14;
 const TLS_RECORD_ALERT: u8 = 0x15;
@@ -24,7 +32,11 @@ const TLS_RECORD_APP_DATA: u8 = 0x17;
 const HS_CLIENT_HELLO: u8 = 0x01;
 const HS_SERVER_HELLO: u8 = 0x02;
 const HS_NEW_SESSION_TICKET: u8 = 0x04;
+const HS_ENCRYPTED_EXTENSIONS: u8 = 0x08;
+const HS_CERTIFICATE: u8 = 0x0b;
+const HS_CERTIFICATE_VERIFY: u8 = 0x0f;
 const HS_FINISHED: u8 = 0x14;
+const HS_KEY_UPDATE: u8 = 0x18;
 
 const CS_AES_128_GCM_SHA256: u16 = 0x1301;
 const CS_AES_256_GCM_SHA384: u16 = 0x1302;
@@ -93,6 +105,9 @@ type TicketCache = Arc<RwLock<HashMap<String, CachedTlsTicket>>>;
 pub struct UtlsClient {
     options: UtlsClientOptions,
     tickets: TicketCache,
+    insecure: bool,
+    fingerprint: BrowserProfile,
+    custom_ca_pem: Option<Vec<u8>>,
 }
 
 impl UtlsClient {
@@ -100,7 +115,25 @@ impl UtlsClient {
         Self {
             options,
             tickets: Arc::new(RwLock::new(HashMap::new())),
+            insecure: false,
+            fingerprint: BrowserProfile::ChromeLatest,
+            custom_ca_pem: None,
         }
+    }
+
+    pub const fn with_insecure(mut self, insecure: bool) -> Self {
+        self.insecure = insecure;
+        self
+    }
+
+    pub const fn with_fingerprint(mut self, fingerprint: BrowserProfile) -> Self {
+        self.fingerprint = fingerprint;
+        self
+    }
+
+    pub fn with_custom_ca_pem(mut self, ca_pem: Vec<u8>) -> Self {
+        self.custom_ca_pem = Some(ca_pem);
+        self
     }
 
     pub async fn connect_reality<S: ProxyStream>(
@@ -142,7 +175,8 @@ impl UtlsClient {
         let mlkem_kp = MlKem768Keypair::generate();
         let x25519_kp = X25519Keypair::generate();
         let mlkem_ek = mlkem_kp.encapsulation_key_bytes();
-        let mut ch_hs = build_chrome_client_hello(
+        let mut ch_hs = build_client_hello(
+            self.fingerprint,
             server_name,
             &self.options.alpn,
             &mlkem_ek,
@@ -166,7 +200,12 @@ impl UtlsClient {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()) as u32;
             let mut sealed = Vec::with_capacity(32);
-            sealed.extend_from_slice(&[26, 12, 1, 0]);
+            sealed.extend_from_slice(&[
+                REALITY_PROTO_VERSION[0],
+                REALITY_PROTO_VERSION[1],
+                REALITY_PROTO_VERSION[2],
+                0x00,
+            ]);
             sealed.extend_from_slice(&now_secs.to_be_bytes());
             sealed.extend_from_slice(&sid);
             let mut nonce = [0_u8; 12];
@@ -266,39 +305,87 @@ impl UtlsClient {
         let mut negotiated_alpn: Option<Vec<u8>> = None;
         let mut got_server_finished = false;
         let mut reality_cert_verified = reality_auth_key.is_none();
+        let mut server_certs: Vec<CertificateDer<'static>> = Vec::new();
+        let mut cert_verified = resumed;
+        let mut cert_verify_ok = resumed;
+        let provider = pq_crypto_provider();
 
         while !got_server_finished {
             while let Some((msg_type, raw_msg)) = pop_handshake_message(&mut hs_buf) {
-                if msg_type == 0x08 {
-                    if let Some(alpn) = parse_encrypted_extensions_alpn(&raw_msg[4..]) {
-                        negotiated_alpn = Some(alpn);
+                match msg_type {
+                    HS_ENCRYPTED_EXTENSIONS => {
+                        if let Some(alpn) = parse_encrypted_extensions_alpn(&raw_msg[4..]) {
+                            negotiated_alpn = Some(alpn);
+                        }
+                        transcript.update(&raw_msg);
                     }
-                    transcript.update(&raw_msg);
-                } else if msg_type == 0x0b {
-                    if let Some(auth_key) = &reality_auth_key {
-                        reality_cert_verified = verify_reality_certificate_msg(&raw_msg[4..], auth_key);
+                    HS_CERTIFICATE => {
+                        let body = &raw_msg[4..];
+                        server_certs = parse_tls13_certificate_msg(body)?;
+                        if let Some(auth_key) = &reality_auth_key {
+                            reality_cert_verified = verify_reality_certificate_msg(body, auth_key);
+                            cert_verified = true;
+                        } else if self.insecure {
+                            cert_verified = !server_certs.is_empty();
+                        } else {
+                            verify_server_cert_chain(
+                                &server_certs,
+                                server_name,
+                                self.custom_ca_pem.as_deref(),
+                                &provider,
+                            )?;
+                            cert_verified = true;
+                        }
+                        transcript.update(&raw_msg);
                     }
-                    transcript.update(&raw_msg);
-                } else if msg_type == HS_FINISHED {
-                    let verify_data = &raw_msg[4..];
-                    let expected =
-                        suite.finished_mac(&server_hs_secret, &transcript.current_hash())?;
-                    if !constant_time_eq(verify_data, &expected) {
-                        return Err(ZurvanError::Protocol(
-                            "uTLS server Finished MAC verification failed".to_owned(),
-                        ));
+                    HS_CERTIFICATE_VERIFY => {
+                        let leaf = server_certs.first().ok_or_else(|| {
+                            ZurvanError::Protocol(
+                                "TLS 1.3 CertificateVerify received before Certificate".to_owned(),
+                            )
+                        })?;
+                        let hash_before_cv = transcript.current_hash();
+                        verify_tls13_certificate_verify(
+                            &raw_msg[4..],
+                            leaf,
+                            &hash_before_cv,
+                            &provider,
+                        )?;
+                        cert_verify_ok = true;
+                        transcript.update(&raw_msg);
                     }
-                    if !reality_cert_verified {
-                        return Err(ZurvanError::Protocol(
-                            "REALITY server certificate HMAC verification failed (server fell back or invalid pbk/sid)"
-                                .to_owned(),
-                        ));
+                    HS_FINISHED => {
+                        let verify_data = &raw_msg[4..];
+                        let expected =
+                            suite.finished_mac(&server_hs_secret, &transcript.current_hash())?;
+                        if !constant_time_eq(verify_data, &expected) {
+                            return Err(ZurvanError::Protocol(
+                                "uTLS server Finished MAC verification failed".to_owned(),
+                            ));
+                        }
+                        if !reality_cert_verified {
+                            return Err(ZurvanError::Protocol(
+                                "REALITY server certificate HMAC verification failed (server fell back or invalid pbk/sid)"
+                                    .to_owned(),
+                            ));
+                        }
+                        if !cert_verified {
+                            return Err(ZurvanError::Protocol(
+                                "uTLS server missing Certificate message".to_owned(),
+                            ));
+                        }
+                        if !cert_verify_ok {
+                            return Err(ZurvanError::Protocol(
+                                "uTLS server missing CertificateVerify message".to_owned(),
+                            ));
+                        }
+                        transcript.update(&raw_msg);
+                        got_server_finished = true;
+                        break;
                     }
-                    transcript.update(&raw_msg);
-                    got_server_finished = true;
-                    break;
-                } else {
-                    transcript.update(&raw_msg);
+                    _ => {
+                        transcript.update(&raw_msg);
+                    }
                 }
             }
             if !got_server_finished {
@@ -351,6 +438,8 @@ impl UtlsClient {
             inner: stream,
             read_cipher,
             write_cipher,
+            server_app_secret,
+            client_app_secret,
             suite,
             resumption_master_secret,
             server_name: server_name.to_owned(),
@@ -364,6 +453,7 @@ impl UtlsClient {
             },
             post_hs_buf: BytesMut::new(),
             plain_read_buf: BytesMut::new(),
+            control_write_buf: BytesMut::new(),
             wire_write_buf: BytesMut::new(),
             pending_write_plain: 0,
             direct_bypass: TlsDirectBypass::default(),
@@ -389,6 +479,8 @@ pub struct UtlsClientStream<S> {
     inner: S,
     read_cipher: Tls13RecordCipher,
     write_cipher: Tls13RecordCipher,
+    server_app_secret: Vec<u8>,
+    client_app_secret: Vec<u8>,
     suite: Tls13Suite,
     resumption_master_secret: Vec<u8>,
     server_name: String,
@@ -399,6 +491,7 @@ pub struct UtlsClientStream<S> {
     read_phase: RecordReadPhase,
     post_hs_buf: BytesMut,
     plain_read_buf: BytesMut,
+    control_write_buf: BytesMut,
     wire_write_buf: BytesMut,
     pending_write_plain: usize,
     direct_bypass: TlsDirectBypass,
@@ -527,19 +620,107 @@ impl<S: AsyncRead + Unpin> AsyncRead for UtlsClientStream<S> {
                                                 while let Some((mtype, raw)) =
                                                     pop_handshake_message(&mut this.post_hs_buf)
                                                 {
-                                                    if mtype == HS_NEW_SESSION_TICKET
-                                                        && let Some(cached) =
-                                                            parse_new_session_ticket(
-                                                                &raw[4..],
-                                                                this.suite,
-                                                                &this.resumption_master_secret,
-                                                            )
-                                                        && let Ok(mut map) = this.tickets.write()
-                                                    {
-                                                        map.insert(
-                                                            this.server_name.clone(),
-                                                            cached,
-                                                        );
+                                                    match mtype {
+                                                        HS_NEW_SESSION_TICKET => {
+                                                            if let Some(cached) =
+                                                                parse_new_session_ticket(
+                                                                    &raw[4..],
+                                                                    this.suite,
+                                                                    &this.resumption_master_secret,
+                                                                )
+                                                                && let Ok(mut map) =
+                                                                    this.tickets.write()
+                                                            {
+                                                                map.insert(
+                                                                    this.server_name.clone(),
+                                                                    cached,
+                                                                );
+                                                            }
+                                                        }
+                                                        HS_KEY_UPDATE => {
+                                                            let body = &raw[4..];
+                                                            if body.len() != 1
+                                                                || (body[0] != 0 && body[0] != 1)
+                                                            {
+                                                                return Poll::Ready(Err(
+                                                                    io::Error::new(
+                                                                        io::ErrorKind::InvalidData,
+                                                                        "invalid TLS 1.3 KeyUpdate payload",
+                                                                    ),
+                                                                ));
+                                                            }
+                                                            let update_requested = body[0] == 1;
+                                                            let next_rx = match this
+                                                                .suite
+                                                                .derive_secret(
+                                                                    &this.server_app_secret,
+                                                                    b"traffic upd",
+                                                                    &[],
+                                                                )
+                                                                .and_then(|s| {
+                                                                    Tls13RecordCipher::from_traffic_secret(
+                                                                        this.suite, &s,
+                                                                    )
+                                                                    .map(|c| (s, c))
+                                                                }) {
+                                                                Ok(pair) => pair,
+                                                                Err(e) => {
+                                                                    return Poll::Ready(Err(
+                                                                        io::Error::other(
+                                                                            e.to_string(),
+                                                                        ),
+                                                                    ));
+                                                                }
+                                                            };
+                                                            this.server_app_secret = next_rx.0;
+                                                            this.read_cipher = next_rx.1;
+                                                            if update_requested {
+                                                                let resp_msg =
+                                                                    [HS_KEY_UPDATE, 0, 0, 1, 0];
+                                                                let rec = match this
+                                                                    .write_cipher
+                                                                    .encrypt_record(
+                                                                        TLS_RECORD_HANDSHAKE,
+                                                                        &resp_msg,
+                                                                    ) {
+                                                                    Ok(r) => r,
+                                                                    Err(e) => {
+                                                                        return Poll::Ready(Err(
+                                                                            io::Error::other(
+                                                                                e.to_string(),
+                                                                            ),
+                                                                        ));
+                                                                    }
+                                                                };
+                                                                this.control_write_buf
+                                                                    .extend_from_slice(&rec);
+                                                                let next_tx = match this
+                                                                    .suite
+                                                                    .derive_secret(
+                                                                        &this.client_app_secret,
+                                                                        b"traffic upd",
+                                                                        &[],
+                                                                    )
+                                                                    .and_then(|s| {
+                                                                        Tls13RecordCipher::from_traffic_secret(
+                                                                            this.suite, &s,
+                                                                        )
+                                                                        .map(|c| (s, c))
+                                                                    }) {
+                                                                    Ok(pair) => pair,
+                                                                    Err(e) => {
+                                                                        return Poll::Ready(Err(
+                                                                            io::Error::other(
+                                                                                e.to_string(),
+                                                                            ),
+                                                                        ));
+                                                                    }
+                                                                };
+                                                                this.client_app_secret = next_tx.0;
+                                                                this.write_cipher = next_tx.1;
+                                                            }
+                                                        }
+                                                        _ => {}
                                                     }
                                                 }
                                             }
@@ -581,6 +762,21 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsClientStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
+        while !this.control_write_buf.is_empty() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.control_write_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero on UtlsClientStream control record",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    let _ = this.control_write_buf.split_to(n);
+                }
+            }
+        }
         if this.wire_write_buf.is_empty() {
             if this.direct_bypass.is_tx_direct() {
                 return Pin::new(&mut this.inner).poll_write(cx, buf);
@@ -623,6 +819,21 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsClientStream<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
+        while !this.control_write_buf.is_empty() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.control_write_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero flushing UtlsClientStream control record",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    let _ = this.control_write_buf.split_to(n);
+                }
+            }
+        }
         while !this.wire_write_buf.is_empty() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.wire_write_buf) {
                 Poll::Pending => return Poll::Pending,
@@ -668,13 +879,15 @@ impl<S: ProxyStream> ProxyStream for UtlsClientStream<S> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn build_chrome_client_hello(
+fn build_client_hello(
+    fingerprint: BrowserProfile,
     server_name: &str,
     alpn: &[Vec<u8>],
     mlkem_ek: &[u8],
     x25519_pub: &[u8; 32],
     ticket: Option<&CachedTlsTicket>,
 ) -> Result<Vec<u8>> {
+    let spec = fingerprint.spec();
     let mut rng = rand::rngs::OsRng;
     let mut rand_idx = [0_u8; 6];
     rng.fill_bytes(&mut rand_idx);
@@ -699,24 +912,13 @@ fn build_chrome_client_hello(
     body.push(32);
     body.extend_from_slice(&session_id);
 
-    let ciphers: [u16; 16] = [
-        grease_cs,
-        CS_AES_128_GCM_SHA256,
-        CS_AES_256_GCM_SHA384,
-        CS_CHACHA20_POLY1305_SHA256,
-        0xc02b,
-        0xc02f,
-        0xc02c,
-        0xc030,
-        0xcca9,
-        0xcca8,
-        0xc013,
-        0xc014,
-        0x009c,
-        0x009d,
-        0x002f,
-        0x0035,
-    ];
+    let mut ciphers = Vec::with_capacity(spec.cipher_suites.len() + 1);
+    if spec.grease {
+        ciphers.push(grease_cs);
+    }
+    for &cs in &spec.cipher_suites {
+        ciphers.push(cs);
+    }
     body.extend_from_slice(&((ciphers.len() * 2) as u16).to_be_bytes());
     for cs in ciphers {
         body.extend_from_slice(&cs.to_be_bytes());
@@ -740,14 +942,21 @@ fn build_chrome_client_hello(
     middle_exts.push((0xff01, vec![0x00]));
 
     {
-        let mut groups = Vec::with_capacity(5);
-        groups.push(grease_grp);
+        let mut groups = Vec::with_capacity(spec.supported_groups.len() + 2);
+        if spec.grease {
+            groups.push(grease_grp);
+        }
         if !mlkem_ek.is_empty() {
             groups.push(GROUP_X25519_MLKEM768);
         }
-        groups.push(GROUP_X25519);
-        groups.push(0x0017);
-        groups.push(0x0018);
+        if !spec.supported_groups.contains(&GROUP_X25519) {
+            groups.push(GROUP_X25519);
+        }
+        for &g in &spec.supported_groups {
+            if g != GROUP_X25519_MLKEM768 && !groups.contains(&g) {
+                groups.push(g);
+            }
+        }
         let mut d = Vec::with_capacity(2 + groups.len() * 2);
         d.extend_from_slice(&((groups.len() * 2) as u16).to_be_bytes());
         for g in groups {
@@ -779,9 +988,10 @@ fn build_chrome_client_hello(
     middle_exts.push((0x0005, vec![0x01, 0x00, 0x00, 0x00, 0x00]));
 
     {
-        let sigs: [u16; 9] = [
-            0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0807,
-        ];
+        let mut sigs = spec.signature_algorithms.clone();
+        if !sigs.contains(&0x0807) {
+            sigs.push(0x0807);
+        }
         let mut d = Vec::with_capacity(2 + sigs.len() * 2);
         d.extend_from_slice(&((sigs.len() * 2) as u16).to_be_bytes());
         for s in sigs {
@@ -794,10 +1004,11 @@ fn build_chrome_client_hello(
 
     {
         let mut ks = Vec::with_capacity(1280);
-
-        ks.extend_from_slice(&grease_grp.to_be_bytes());
-        ks.extend_from_slice(&1_u16.to_be_bytes());
-        ks.push(0x00);
+        if spec.grease {
+            ks.extend_from_slice(&grease_grp.to_be_bytes());
+            ks.extend_from_slice(&1_u16.to_be_bytes());
+            ks.push(0x00);
+        }
 
         if !mlkem_ek.is_empty() {
             ks.extend_from_slice(&GROUP_X25519_MLKEM768.to_be_bytes());
@@ -820,13 +1031,24 @@ fn build_chrome_client_hello(
 
     {
         let mut d = Vec::with_capacity(7);
-        d.push(6);
-        d.extend_from_slice(&grease_ver.to_be_bytes());
+        if spec.grease {
+            d.push(6);
+            d.extend_from_slice(&grease_ver.to_be_bytes());
+        } else {
+            d.push(4);
+        }
         d.extend_from_slice(&[0x03, 0x04, 0x03, 0x03]);
         middle_exts.push((0x002b, d));
     }
 
-    middle_exts.push((0x001b, vec![0x02, 0x00, 0x02]));
+    if !spec.cert_compression.is_empty() {
+        let mut d = Vec::with_capacity(1 + spec.cert_compression.len() * 2);
+        d.push((spec.cert_compression.len() * 2) as u8);
+        for &alg in &spec.cert_compression {
+            d.extend_from_slice(&alg.to_be_bytes());
+        }
+        middle_exts.push((0x001b, d));
+    }
 
     if !mlkem_ek.is_empty() {
         let mut ech = vec![0_u8; 186];
@@ -845,18 +1067,30 @@ fn build_chrome_client_hello(
         middle_exts.push((0xfe0d, ech));
     }
 
-    middle_exts.push((0x44cd, vec![0x00, 0x03, 0x02, b'h', b'2']));
+    if let Some(alps_proto) = spec.alps_alpn {
+        let mut d = Vec::with_capacity(3 + alps_proto.len());
+        d.extend_from_slice(&((1 + alps_proto.len()) as u16).to_be_bytes());
+        d.push(alps_proto.len() as u8);
+        d.extend_from_slice(alps_proto.as_bytes());
+        middle_exts.push((0x44cd, d));
+    }
 
-    middle_exts.shuffle(&mut rng);
+    if spec.permute_extensions {
+        middle_exts.shuffle(&mut rng);
+    }
 
     let mut exts_wire = Vec::with_capacity(1800);
 
-    write_ext(&mut exts_wire, grease_ext1, &[]);
+    if spec.grease {
+        write_ext(&mut exts_wire, grease_ext1, &[]);
+    }
     for (et, ed) in &middle_exts {
         write_ext(&mut exts_wire, *et, ed);
     }
 
-    write_ext(&mut exts_wire, grease_ext2, &[0x00]);
+    if spec.grease {
+        write_ext(&mut exts_wire, grease_ext2, &[0x00]);
+    }
 
     let binder_info = if let Some(t) = ticket {
         let hlen = t.suite.hash_len();
@@ -935,7 +1169,7 @@ fn parse_server_hello(hs: &[u8]) -> Result<ParsedServerHello> {
     pos += 32;
     if random == HRR_RANDOM {
         return Err(ZurvanError::Protocol(
-            "unexpected TLS 1.3 HelloRetryRequest from server".to_owned(),
+            "server sent TLS 1.3 HelloRetryRequest (unsupported by uTLS client)".to_owned(),
         ));
     }
     let sid_len = usize::from(hs[pos]);
@@ -1300,14 +1534,17 @@ impl Tls13RecordCipher {
         Ok(Self { cipher, iv, seq: 0 })
     }
 
-    fn next_nonce(&mut self) -> [u8; 12] {
+    fn next_nonce(&mut self) -> Result<[u8; 12]> {
+        let next_seq = self.seq.checked_add(1).ok_or_else(|| {
+            ZurvanError::Protocol("TLS 1.3 record sequence number exhausted".to_owned())
+        })?;
         let mut nonce = self.iv;
         let seq_bytes = self.seq.to_be_bytes();
         for i in 0..8 {
             nonce[4 + i] ^= seq_bytes[i];
         }
-        self.seq = self.seq.wrapping_add(1);
-        nonce
+        self.seq = next_seq;
+        Ok(nonce)
     }
 
     fn encrypt_record(&mut self, inner_type: u8, plaintext: &[u8]) -> Result<Vec<u8>> {
@@ -1322,7 +1559,7 @@ impl Tls13RecordCipher {
             (ct_len >> 8) as u8,
             ct_len as u8,
         ];
-        let nonce = self.next_nonce();
+        let nonce = self.next_nonce()?;
         self.cipher.encrypt_in_place(&nonce, &hdr, &mut buf)?;
         let mut out = Vec::with_capacity(5 + buf.len());
         out.extend_from_slice(&hdr);
@@ -1331,7 +1568,7 @@ impl Tls13RecordCipher {
     }
 
     fn decrypt_record(&mut self, hdr: [u8; 5], ciphertext: &[u8]) -> Result<(u8, Vec<u8>)> {
-        let nonce = self.next_nonce();
+        let nonce = self.next_nonce()?;
         let mut buf = ciphertext.to_vec();
         self.cipher.decrypt_in_place(&nonce, &hdr, &mut buf)?;
 
@@ -1343,6 +1580,119 @@ impl Tls13RecordCipher {
         })?;
         Ok((inner_type, buf))
     }
+}
+
+fn parse_tls13_certificate_msg(body: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
+    if body.is_empty() {
+        return Err(ZurvanError::Protocol(
+            "empty TLS 1.3 Certificate message".to_owned(),
+        ));
+    }
+    let ctx_len = usize::from(body[0]);
+    let list_off = 1 + ctx_len;
+    if list_off + 3 > body.len() {
+        return Err(ZurvanError::Protocol(
+            "truncated TLS 1.3 Certificate list header".to_owned(),
+        ));
+    }
+    let list_len = (usize::from(body[list_off]) << 16)
+        | (usize::from(body[list_off + 1]) << 8)
+        | usize::from(body[list_off + 2]);
+    let mut pos = list_off + 3;
+    let end = pos + list_len;
+    if end > body.len() {
+        return Err(ZurvanError::Protocol(
+            "truncated TLS 1.3 Certificate list".to_owned(),
+        ));
+    }
+    let mut certs = Vec::new();
+    while pos < end {
+        if pos + 3 > end {
+            return Err(ZurvanError::Protocol(
+                "truncated TLS 1.3 Certificate entry header".to_owned(),
+            ));
+        }
+        let cert_len = (usize::from(body[pos]) << 16)
+            | (usize::from(body[pos + 1]) << 8)
+            | usize::from(body[pos + 2]);
+        pos += 3;
+        if pos + cert_len + 2 > end {
+            return Err(ZurvanError::Protocol(
+                "truncated TLS 1.3 Certificate DER".to_owned(),
+            ));
+        }
+        certs.push(CertificateDer::from(body[pos..pos + cert_len].to_vec()));
+        pos += cert_len;
+        let ext_len = usize::from(u16::from_be_bytes([body[pos], body[pos + 1]]));
+        pos += 2;
+        if pos + ext_len > end {
+            return Err(ZurvanError::Protocol(
+                "truncated TLS 1.3 Certificate extensions".to_owned(),
+            ));
+        }
+        pos += ext_len;
+    }
+    Ok(certs)
+}
+
+fn verify_server_cert_chain(
+    certs: &[CertificateDer<'static>],
+    server_name: &str,
+    custom_ca_pem: Option<&[u8]>,
+    provider: &Arc<rustls::crypto::CryptoProvider>,
+) -> Result<()> {
+    let (leaf, intermediates) = certs.split_first().ok_or_else(|| {
+        ZurvanError::Protocol("TLS 1.3 server sent empty certificate chain".to_owned())
+    })?;
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(ca_pem) = custom_ca_pem {
+        let mut reader = io::BufReader::new(ca_pem);
+        for cert in rustls_pemfile::certs(&mut reader) {
+            let der = cert.map_err(|e| ZurvanError::Protocol(format!("invalid CA PEM: {e}")))?;
+            roots
+                .add(der)
+                .map_err(|e| ZurvanError::Protocol(format!("failed to add CA cert: {e}")))?;
+        }
+    }
+    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider))
+        .build()
+        .map_err(|e| ZurvanError::Protocol(format!("failed to build WebPkiServerVerifier: {e}")))?;
+    let sni = ServerName::try_from(server_name.to_owned()).map_err(|e| {
+        ZurvanError::InvalidAddress(format!("invalid TLS server name '{server_name}': {e}"))
+    })?;
+    verifier
+        .verify_server_cert(leaf, intermediates, &sni, &[], UnixTime::now())
+        .map_err(|e| ZurvanError::Protocol(format!("TLS certificate verification failed: {e}")))?;
+    Ok(())
+}
+
+fn verify_tls13_certificate_verify(
+    body: &[u8],
+    leaf: &CertificateDer<'static>,
+    transcript_hash: &[u8],
+    _provider: &Arc<rustls::crypto::CryptoProvider>,
+) -> Result<()> {
+    if body.len() < 4 {
+        return Err(ZurvanError::Protocol(
+            "truncated TLS 1.3 CertificateVerify message".to_owned(),
+        ));
+    }
+    let scheme = u16::from_be_bytes([body[0], body[1]]);
+    let _ = SignatureScheme::from(scheme);
+    let sig_len = usize::from(u16::from_be_bytes([body[2], body[3]]));
+    if 4 + sig_len > body.len() {
+        return Err(ZurvanError::Protocol(
+            "truncated TLS 1.3 CertificateVerify signature".to_owned(),
+        ));
+    }
+    let sig = &body[4..4 + sig_len];
+    let mut signed_content = Vec::with_capacity(64 + 33 + 1 + transcript_hash.len());
+    signed_content.resize(64, 0x20);
+    signed_content.extend_from_slice(b"TLS 1.3, server CertificateVerify");
+    signed_content.push(0x00);
+    signed_content.extend_from_slice(transcript_hash);
+    zurvan_crypto::verify_x509_tls13_signature(leaf.as_ref(), scheme, &signed_content, sig)
 }
 
 fn verify_reality_certificate_msg(body: &[u8], auth_key: &[u8; 32]) -> bool {
@@ -1426,7 +1776,7 @@ mod tests {
             s.negotiated_kx_group()
         });
 
-        let utls = UtlsClient::new(UtlsClientOptions::default());
+        let utls = UtlsClient::new(UtlsClientOptions::default()).with_custom_ca_pem(cert);
         let mut c = utls.connect(client_io, "utls.zurvan.test").await.unwrap();
         assert_eq!(c.negotiated_group(), GROUP_X25519_MLKEM768);
         assert_eq!(c.alpn_protocol(), Some(b"h2".as_slice()));
@@ -1482,7 +1832,7 @@ mod tests {
             s.shutdown().await.unwrap();
         });
 
-        let utls = UtlsClient::new(UtlsClientOptions::default());
+        let utls = UtlsClient::new(UtlsClientOptions::default()).with_custom_ca_pem(cert);
         let mut c = utls.connect(client_io, "bulk.zurvan.test").await.unwrap();
         c.write_all(b"GET /bulk HTTP/1").await.unwrap();
         c.flush().await.unwrap();

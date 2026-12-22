@@ -86,12 +86,29 @@ impl ReversePortal {
     pub async fn dispatch_to_bridge(&self, stream: BoxedStream) -> Result<()> {
         let sender = self
             .bridges
-            .iter()
-            .next()
+            .get(&self.config.domain)
             .map(|e| e.value().clone())
+            .or_else(|| self.bridges.iter().next().map(|e| e.value().clone()))
             .ok_or_else(|| {
                 ZurvanError::Protocol(format!(
                     "reverse portal '{}' has no connected bridge",
+                    self.config.tag
+                ))
+            })?;
+        sender
+            .send(stream)
+            .await
+            .map_err(|_| ZurvanError::Closed("reverse bridge channel closed"))
+    }
+
+    pub async fn dispatch_to_bridge_by_id(&self, bridge_id: &str, stream: BoxedStream) -> Result<()> {
+        let sender = self
+            .bridges
+            .get(bridge_id)
+            .map(|e| e.value().clone())
+            .ok_or_else(|| {
+                ZurvanError::Protocol(format!(
+                    "reverse portal '{}' has no connected bridge '{bridge_id}'",
                     self.config.tag
                 ))
             })?;
@@ -106,9 +123,11 @@ pub async fn write_reverse_handshake<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     domain: &str,
 ) -> Result<()> {
+    let dom_len = u16::try_from(domain.len())
+        .map_err(|_| ZurvanError::Protocol("reverse handshake domain exceeds 65535 bytes".into()))?;
     let mut hdr = Vec::with_capacity(6 + domain.len());
     hdr.extend_from_slice(&REVERSE_MAGIC);
-    hdr.extend_from_slice(&(domain.len() as u16).to_be_bytes());
+    hdr.extend_from_slice(&dom_len.to_be_bytes());
     hdr.extend_from_slice(domain.as_bytes());
     writer.write_all(&hdr).await?;
     writer.flush().await?;

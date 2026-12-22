@@ -4,7 +4,7 @@ use aes_gcm::{AeadInPlace, Aes128Gcm, Nonce};
 use hkdf::Hkdf;
 use sha2::Sha256;
 
-use crate::sniff::tls::{OwnedTlsSniff, parse_client_hello_handshake};
+use crate::sniff::tls::{OwnedTlsSniff, parse_client_hello_alpn_list, parse_client_hello_handshake};
 
 const QUIC_V1: u32 = 0x0000_0001;
 const QUIC_V2: u32 = 0x6b33_43cf;
@@ -19,7 +19,39 @@ const QUIC_V2_SALT: [u8; 20] = [
     0xf9, 0xbd, 0x2e, 0xd9,
 ];
 
+type CryptoSegment = (usize, Vec<u8>);
+
 pub fn sniff_quic_initial(packet: &[u8]) -> Option<OwnedTlsSniff> {
+    let mut offset = 0_usize;
+    let mut segments: Vec<CryptoSegment> = Vec::new();
+
+    while offset < packet.len() {
+        let slice = &packet[offset..];
+        let Some((consumed, crypto_segs)) = decrypt_quic_initial_datagram(slice) else {
+            break;
+        };
+        segments.extend(crypto_segs);
+        if consumed == 0 {
+            break;
+        }
+        offset += consumed;
+    }
+
+    if segments.is_empty() {
+        return None;
+    }
+
+    let crypto_data = reassemble_contiguous_crypto(&segments)?;
+    let tls = parse_client_hello_handshake(&crypto_data)?;
+    let alpn_list = parse_client_hello_alpn_list(&crypto_data);
+    Some(OwnedTlsSniff {
+        sni: tls.sni.map(str::to_owned),
+        alpn: tls.alpn.map(str::to_owned),
+        alpn_list,
+    })
+}
+
+fn decrypt_quic_initial_datagram(packet: &[u8]) -> Option<(usize, Vec<CryptoSegment>)> {
     if packet.len() < 40 {
         return None;
     }
@@ -121,12 +153,8 @@ pub fn sniff_quic_initial(packet: &[u8]) -> Option<OwnedTlsSniff> {
     aead.decrypt_in_place(Nonce::from_slice(&nonce_bytes), &header, &mut plaintext)
         .ok()?;
 
-    let crypto_data = extract_crypto_stream(&plaintext)?;
-    let tls = parse_client_hello_handshake(&crypto_data)?;
-    Some(OwnedTlsSniff {
-        sni: tls.sni.map(str::to_owned),
-        alpn: tls.alpn.map(str::to_owned),
-    })
+    let segments = extract_crypto_segments(&plaintext)?;
+    Some((payload_end, segments))
 }
 
 pub fn build_test_quic_v1_initial_packet(dcid: &[u8], client_hello: &[u8]) -> Option<Vec<u8>> {
@@ -217,10 +245,9 @@ fn hkdf_expand_label(hkdf: &Hkdf<Sha256>, label: &[u8], out: &mut [u8]) -> Optio
     hkdf.expand(&info[..info_len], out).ok()
 }
 
-fn extract_crypto_stream(frames: &[u8]) -> Option<Vec<u8>> {
+fn extract_crypto_segments(frames: &[u8]) -> Option<Vec<CryptoSegment>> {
     let mut pos = 0_usize;
-    let mut segments: Vec<(usize, &[u8])> = Vec::new();
-    let mut max_end = 0_usize;
+    let mut segments: Vec<CryptoSegment> = Vec::new();
 
     while pos < frames.len() {
         let frame_type = frames[pos];
@@ -241,23 +268,47 @@ fn extract_crypto_stream(frames: &[u8]) -> Option<Vec<u8>> {
                 if end > 16 * 1024 {
                     return None;
                 }
-                max_end = max_end.max(end);
-                segments.push((offset, &frames[pos..pos + len]));
+                segments.push((offset, frames[pos..pos + len].to_vec()));
                 pos += len;
             }
             _ => break,
         }
     }
 
-    if segments.is_empty() || max_end == 0 {
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments)
+}
+
+fn reassemble_contiguous_crypto(segments: &[CryptoSegment]) -> Option<Vec<u8>> {
+    let mut sorted: Vec<(usize, &[u8])> = segments
+        .iter()
+        .map(|(off, data)| (*off, data.as_slice()))
+        .collect();
+    sorted.sort_by_key(|&(off, _)| off);
+
+    if sorted.first().is_none_or(|&(off, _)| off != 0) {
         return None;
     }
 
-    let mut reassembled = vec![0_u8; max_end];
-    for (offset, data) in segments {
-        reassembled[offset..offset + data.len()].copy_from_slice(data);
+    let mut out = Vec::new();
+    for (offset, data) in sorted {
+        if offset > out.len() {
+            break;
+        }
+        let overlap = out.len() - offset;
+        if overlap < data.len() {
+            let remaining = (16 * 1024_usize).saturating_sub(out.len());
+            let take = (data.len() - overlap).min(remaining);
+            out.extend_from_slice(&data[overlap..overlap + take]);
+        }
     }
-    Some(reassembled)
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {

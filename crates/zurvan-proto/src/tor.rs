@@ -114,6 +114,18 @@ impl TorOutbound {
         drop(guard);
         let deadline = tokio::time::Instant::now() + self.config.connect_timeout;
         while tokio::time::Instant::now() < deadline {
+            {
+                let mut guard = self.child.lock().await;
+                if let Some(child) = guard.as_mut()
+                    && let Ok(Some(status)) = child.try_wait()
+                {
+                    *guard = None;
+                    return Err(ZurvanError::Protocol(format!(
+                        "tor process for '{}' exited prematurely with status {status}",
+                        self.config.tag
+                    )));
+                }
+            }
             if tokio::net::TcpStream::connect(self.config.socks_addr)
                 .await
                 .is_ok()
@@ -126,6 +138,16 @@ impl TorOutbound {
             operation: "tor_socks_bootstrap",
             duration: self.config.connect_timeout,
         })
+    }
+}
+
+impl Drop for TorOutbound {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.child.try_lock()
+            && let Some(mut child) = guard.take()
+        {
+            let _ = child.start_kill();
+        }
     }
 }
 

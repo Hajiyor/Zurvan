@@ -103,6 +103,8 @@ pub struct GrpcH2Stream {
     recv: h2::RecvStream,
     raw_in: BytesMut,
     plain_in: Bytes,
+    pending_out: Bytes,
+    pending_plain_len: usize,
 }
 
 impl GrpcH2Stream {
@@ -140,6 +142,8 @@ impl GrpcH2Stream {
             recv: resp.into_body(),
             raw_in: BytesMut::with_capacity(8192),
             plain_in: Bytes::new(),
+            pending_out: Bytes::new(),
+            pending_plain_len: 0,
         })
     }
 
@@ -165,7 +169,11 @@ impl GrpcH2Stream {
             .send_response(resp, false)
             .map_err(|err| ZurvanError::Protocol(format!("h2 send_response: {err}")))?;
 
-        tokio::spawn(async move { while let Some(Ok(_)) = server.accept().await {} });
+        tokio::spawn(async move {
+            while let Some(Ok((_req, mut extra_respond))) = server.accept().await {
+                extra_respond.send_reset(h2::Reason::REFUSED_STREAM);
+            }
+        });
 
         Ok((
             path,
@@ -174,6 +182,8 @@ impl GrpcH2Stream {
                 recv: req.into_body(),
                 raw_in: BytesMut::with_capacity(8192),
                 plain_in: Bytes::new(),
+                pending_out: Bytes::new(),
+                pending_plain_len: 0,
             },
         ))
     }
@@ -219,22 +229,81 @@ impl AsyncRead for GrpcH2Stream {
 impl AsyncWrite for GrpcH2Stream {
     fn poll_write(
         self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let frame = encode_grpc_gun_frame(buf);
-        self.get_mut()
-            .send
-            .send_data(frame, false)
-            .map_err(io::Error::other)?;
-        Poll::Ready(Ok(buf.len()))
+        let this = self.get_mut();
+        if this.pending_out.is_empty() {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let take = buf.len().min(16 * 1024);
+            this.pending_out = encode_grpc_gun_frame(&buf[..take]);
+            this.pending_plain_len = take;
+        }
+        while !this.pending_out.is_empty() {
+            let want = this.pending_out.len().min(16 * 1024);
+            this.send.reserve_capacity(want);
+            match this.send.poll_capacity(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "gRPC h2 send stream closed",
+                    )));
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    return Poll::Ready(Err(io::Error::other(err)));
+                }
+                Poll::Ready(Some(Ok(cap))) => {
+                    let send_len = cap.min(want);
+                    let chunk = this.pending_out.split_to(send_len);
+                    this.send
+                        .send_data(chunk, false)
+                        .map_err(io::Error::other)?;
+                }
+            }
+        }
+        let written = this.pending_plain_len;
+        this.pending_plain_len = 0;
+        Poll::Ready(Ok(written))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        while !this.pending_out.is_empty() {
+            let want = this.pending_out.len().min(16 * 1024);
+            this.send.reserve_capacity(want);
+            match this.send.poll_capacity(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "gRPC h2 send stream closed",
+                    )));
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    return Poll::Ready(Err(io::Error::other(err)));
+                }
+                Poll::Ready(Some(Ok(cap))) => {
+                    let send_len = cap.min(want);
+                    let chunk = this.pending_out.split_to(send_len);
+                    this.send
+                        .send_data(chunk, false)
+                        .map_err(io::Error::other)?;
+                }
+            }
+        }
+        this.pending_plain_len = 0;
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.as_mut().poll_flush(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
         let mut trailers = http::HeaderMap::new();
         trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
         let _ = self.get_mut().send.send_trailers(trailers);

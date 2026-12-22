@@ -11,11 +11,12 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{debug, info};
 use zurvan_common::{
     Address, BoxFuture, BoxedPacketConn, BoxedStream, Dialer, Inbound, Network, Outbound,
     ProxyStream, Result, SessionMeta, ZurvanError,
 };
+use zurvan_crypto::hkdf_sha256;
 
 use crate::dial_tcp_or_detour;
 use crate::inbound::SessionHandler;
@@ -31,9 +32,25 @@ pub fn derive_mieru_key(username: &str, password: &str) -> [u8; 32] {
     key
 }
 
+pub fn derive_mieru_session_keys(
+    master_key: &[u8; 32],
+    client_nonce: &[u8; 16],
+    server_nonce: &[u8; 16],
+) -> Result<([u8; 32], [u8; 32])> {
+    let mut salt = [0_u8; 32];
+    salt[..16].copy_from_slice(client_nonce);
+    salt[16..32].copy_from_slice(server_nonce);
+    let mut c2s = [0_u8; 32];
+    let mut s2c = [0_u8; 32];
+    hkdf_sha256(&salt, master_key, b"mieru-v1-c2s", &mut c2s)?;
+    hkdf_sha256(&salt, master_key, b"mieru-v1-s2c", &mut s2c)?;
+    Ok((c2s, s2c))
+}
+
 pub struct MieruStream<S> {
     inner: S,
-    cipher: ChaCha20Poly1305,
+    rx_cipher: ChaCha20Poly1305,
+    tx_cipher: ChaCha20Poly1305,
     rx_nonce: u64,
     tx_nonce: u64,
     read_raw: BytesMut,
@@ -52,9 +69,14 @@ impl<S> std::fmt::Debug for MieruStream<S> {
 
 impl<S> MieruStream<S> {
     pub fn new(inner: S, key: [u8; 32], mtu: usize) -> Self {
+        Self::with_directional_keys(inner, key, key, mtu)
+    }
+
+    pub fn with_directional_keys(inner: S, tx_key: [u8; 32], rx_key: [u8; 32], mtu: usize) -> Self {
         Self {
             inner,
-            cipher: ChaCha20Poly1305::new(&key.into()),
+            rx_cipher: ChaCha20Poly1305::new(&rx_key.into()),
+            tx_cipher: ChaCha20Poly1305::new(&tx_key.into()),
             rx_nonce: 0,
             tx_nonce: 0,
             read_raw: BytesMut::with_capacity(4096),
@@ -92,7 +114,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for MieruStream<S> {
                     let nonce = Self::nonce_bytes(this.rx_nonce);
                     this.rx_nonce = this.rx_nonce.wrapping_add(1);
                     let plain = this
-                        .cipher
+                        .rx_cipher
                         .decrypt(Nonce::from_slice(&nonce), ct.as_ref())
                         .map_err(|_| std::io::Error::other("mieru AEAD decrypt failed"))?;
                     this.read_plain.extend_from_slice(&plain);
@@ -144,7 +166,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MieruStream<S> {
         let nonce = Self::nonce_bytes(this.tx_nonce);
         this.tx_nonce = this.tx_nonce.wrapping_add(1);
         let ct = this
-            .cipher
+            .tx_cipher
             .encrypt(Nonce::from_slice(&nonce), &buf[..take])
             .map_err(|_| std::io::Error::other("mieru AEAD encrypt failed"))?;
         this.write_buf.put_u16(ct.len() as u16);
@@ -181,7 +203,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MieruStream<S> {
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        std::task::ready!(self.as_mut().poll_flush(cx))?;
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
@@ -235,18 +258,28 @@ impl Outbound for MieruOutbound {
 
     fn dial_tcp<'a>(&'a self, meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedStream>> {
         Box::pin(async move {
-            let tcp = dial_tcp_or_detour(
+            let mut tcp = dial_tcp_or_detour(
                 self.dialer.as_ref(),
                 &self.config.server,
                 self.config.server_port,
                 self.config.connect_timeout,
             )
             .await?;
-            let key = derive_mieru_key(&self.config.username, &self.config.password);
-            let mut stream = MieruStream::new(tcp, key, self.config.mtu);
+            let master_key = derive_mieru_key(&self.config.username, &self.config.password);
+            let mut client_nonce = [0_u8; 16];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut client_nonce);
+            tcp.write_all(&client_nonce).await?;
+            tcp.flush().await?;
+            let mut server_nonce = [0_u8; 16];
+            tcp.read_exact(&mut server_nonce).await?;
+            let (tx_key, rx_key) =
+                derive_mieru_session_keys(&master_key, &client_nonce, &server_nonce)?;
+            let mut stream = MieruStream::with_directional_keys(tcp, tx_key, rx_key, self.config.mtu);
             let dest_s = meta.destination.to_string();
+            let dest_len = u16::try_from(dest_s.len())
+                .map_err(|_| ZurvanError::InvalidAddress("Mieru destination too long".into()))?;
             let mut req = Vec::with_capacity(2 + dest_s.len());
-            req.extend_from_slice(&(dest_s.len() as u16).to_be_bytes());
+            req.extend_from_slice(&dest_len.to_be_bytes());
             req.extend_from_slice(dest_s.as_bytes());
             stream.write_all(&req).await?;
             stream.flush().await?;
@@ -331,6 +364,17 @@ impl Inbound for MieruInbound {
                         let tag = self.config.tag.clone();
                         let conn_cancel = cancel.child_token();
                         tokio::spawn(async move {
+                            let mut client_nonce = [0_u8; 16];
+                            if tcp.read_exact(&mut client_nonce).await.is_err() {
+                                return;
+                            }
+                            let mut server_nonce = [0_u8; 16];
+                            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut server_nonce);
+                            if tcp.write_all(&server_nonce).await.is_err()
+                                || tcp.flush().await.is_err()
+                            {
+                                return;
+                            }
                             let mut frame_hdr = [0_u8; 2];
                             if tcp.read_exact(&mut frame_hdr).await.is_err() {
                                 return;
@@ -344,29 +388,38 @@ impl Inbound for MieruInbound {
                                 return;
                             }
                             let nonce0 = MieruStream::<tokio::net::TcpStream>::nonce_bytes(0);
-                            let mut matched: Option<(String, [u8; 32])> = None;
+                            let mut matched: Option<(String, [u8; 32], [u8; 32])> = None;
                             for entry in users_ref.iter() {
-                                let k = derive_mieru_key(entry.key(), entry.value());
-                                let cipher = ChaCha20Poly1305::new((&k).into());
+                                let mk = derive_mieru_key(entry.key(), entry.value());
+                                let Ok((c2s, s2c)) =
+                                    derive_mieru_session_keys(&mk, &client_nonce, &server_nonce)
+                                else {
+                                    continue;
+                                };
+                                let cipher = ChaCha20Poly1305::new((&c2s).into());
                                 if cipher.decrypt(Nonce::from_slice(&nonce0), ct.as_slice()).is_ok() {
-                                    matched = Some((entry.key().clone(), k));
+                                    matched = Some((entry.key().clone(), c2s, s2c));
                                     break;
                                 }
                             }
-                            if matched.is_none() {
-                                let cipher = ChaCha20Poly1305::new((&key).into());
+                            if matched.is_none()
+                                && let Ok((c2s, s2c)) =
+                                    derive_mieru_session_keys(&key, &client_nonce, &server_nonce)
+                            {
+                                let cipher = ChaCha20Poly1305::new((&c2s).into());
                                 if cipher.decrypt(Nonce::from_slice(&nonce0), ct.as_slice()).is_ok() {
-                                    matched = Some(("default".to_owned(), key));
+                                    matched = Some(("default".to_owned(), c2s, s2c));
                                 }
                             }
-                            let Some((user_name, active_key)) = matched else {
+                            let Some((user_name, rx_key, tx_key)) = matched else {
                                 return;
                             };
                             let mut prefix = Vec::with_capacity(2 + frame_len);
                             prefix.extend_from_slice(&frame_hdr);
                             prefix.extend_from_slice(&ct);
                             let prefixed = crate::inbound::PrefixedStream::new(prefix, tcp);
-                            let mut stream = MieruStream::new(prefixed, active_key, mtu);
+                            let mut stream =
+                                MieruStream::with_directional_keys(prefixed, tx_key, rx_key, mtu);
                             let mut len_b = [0_u8; 2];
                             if stream.read_exact(&mut len_b).await.is_err() {
                                 return;
@@ -379,7 +432,9 @@ impl Inbound for MieruInbound {
                             let Ok(dest) = dest_str.parse::<Address>() else { return };
                             let mut meta = SessionMeta::new(Network::Tcp, peer, dest, tag.as_str());
                             meta.user_id = Some(user_name.into());
-                            let _ = handler.handle_tcp(meta, Box::new(stream), conn_cancel).await;
+                            if let Err(err) = handler.handle_tcp(meta, Box::new(stream), conn_cancel).await {
+                                debug!(tag = %tag, %peer, error = %err, "Mieru session ended");
+                            }
                         });
                     }
                 }

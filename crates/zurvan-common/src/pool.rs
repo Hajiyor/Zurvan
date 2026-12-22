@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::BytesMut;
 
-pub const DEFAULT_MAX_SLABS_PER_BUCKET: usize = 8;
+pub const DEFAULT_MAX_SLABS_PER_BUCKET: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(usize)]
@@ -126,8 +126,11 @@ impl ThreadLocalPool {
     }
 
     fn release(&mut self, class: SizeClass, buf: BytesMut) {
+        if buf.len() != class.bytes() {
+            return;
+        }
         let bucket = &mut self.buckets[class.bucket_index()];
-        if buf.len() == class.bytes() && bucket.len() < self.max_per_bucket {
+        if bucket.len() < self.max_per_bucket {
             bucket.push(buf);
             POOL_RETURNS.fetch_add(1, Ordering::Relaxed);
         } else {

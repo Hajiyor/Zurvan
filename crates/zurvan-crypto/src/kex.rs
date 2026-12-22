@@ -71,6 +71,10 @@ impl MlKem768Keypair {
         self.ek.as_bytes().as_slice().to_vec()
     }
 
+    pub fn decapsulation_key_bytes(&self) -> Vec<u8> {
+        self.dk.as_bytes().as_slice().to_vec()
+    }
+
     pub fn encapsulate(peer_ek_bytes: &[u8]) -> Result<(Vec<u8>, SecretKey<32>)> {
         let encoded = Encoded::<<MlKem768 as KemCore>::EncapsulationKey>::try_from(peer_ek_bytes)
             .map_err(|_| {

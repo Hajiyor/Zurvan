@@ -7,14 +7,15 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{debug, info};
 use zurvan_common::{
     Address, BoxFuture, BoxedPacketConn, BoxedStream, Dialer, Inbound, Network, Outbound,
     ProxyStream, Result, SessionMeta, ZurvanError,
 };
+use zurvan_crypto::constant_time_eq;
 
 use crate::dial_tcp_or_detour;
 use crate::inbound::SessionHandler;
@@ -47,7 +48,11 @@ pub fn encode_naive_padded_frame(payload: &[u8], pad_len: u8) -> Vec<u8> {
     out.extend_from_slice(&len_u16.to_be_bytes());
     out.push(pad_len);
     out.extend_from_slice(&payload[..usize::from(len_u16)]);
-    out.resize(out.len() + usize::from(pad_len), 0);
+    if pad_len > 0 {
+        let start = out.len();
+        out.resize(start + usize::from(pad_len), 0);
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut out[start..]);
+    }
     out
 }
 
@@ -111,6 +116,9 @@ pub struct NaiveH2Stream {
     send: h2::SendStream<Bytes>,
     recv: h2::RecvStream,
     read_buf: BytesMut,
+    decoded_buf: BytesMut,
+    write_buf: Bytes,
+    pending_write_plain: usize,
     padding: bool,
     padded_reads_left: u8,
     padded_writes_left: u8,
@@ -132,18 +140,17 @@ impl AsyncRead for NaiveH2Stream {
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
         loop {
+            if !this.decoded_buf.is_empty() {
+                let take = this.decoded_buf.len().min(buf.remaining());
+                buf.put_slice(&this.decoded_buf.split_to(take));
+                return Poll::Ready(Ok(()));
+            }
             if this.padding && this.padded_reads_left > 0 {
                 if let Some((plain, consumed)) = decode_naive_padded_frame(&this.read_buf) {
                     let _ = this.read_buf.split_to(consumed);
                     this.padded_reads_left -= 1;
-                    let take = plain.len().min(buf.remaining());
-                    buf.put_slice(&plain[..take]);
-                    if take < plain.len() {
-                        let mut rest = BytesMut::from(&plain[take..]);
-                        rest.extend_from_slice(&this.read_buf);
-                        this.read_buf = rest;
-                    }
-                    return Poll::Ready(Ok(()));
+                    this.decoded_buf.extend_from_slice(&plain);
+                    continue;
                 }
             } else if !this.read_buf.is_empty() {
                 let take = this.read_buf.len().min(buf.remaining());
@@ -168,32 +175,83 @@ impl AsyncRead for NaiveH2Stream {
 impl AsyncWrite for NaiveH2Stream {
     fn poll_write(
         self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
+        if this.write_buf.is_empty() {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let take = buf.len().min(16384);
+            let payload = if this.padding && this.padded_writes_left > 0 {
+                this.padded_writes_left -= 1;
+                let mut r = [0_u8; 1];
+                rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut r);
+                let pad = r[0];
+                Bytes::from(encode_naive_padded_frame(&buf[..take], pad))
+            } else {
+                Bytes::copy_from_slice(&buf[..take])
+            };
+            this.write_buf = payload;
+            this.pending_write_plain = take;
         }
-        let take = buf.len().min(16384);
-        let payload = if this.padding && this.padded_writes_left > 0 {
-            this.padded_writes_left -= 1;
-            let pad = (take % 32) as u8;
-            Bytes::from(encode_naive_padded_frame(&buf[..take], pad))
-        } else {
-            Bytes::copy_from_slice(&buf[..take])
-        };
-        this.send
-            .send_data(payload, false)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        Poll::Ready(Ok(take))
+        while !this.write_buf.is_empty() {
+            this.send.reserve_capacity(this.write_buf.len());
+            match this.send.poll_capacity(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "Naive H2 send stream closed",
+                    )));
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Err(std::io::Error::other(e.to_string())));
+                }
+                Poll::Ready(Some(Ok(cap))) => {
+                    let send_now = cap.min(this.write_buf.len());
+                    let chunk = this.write_buf.split_to(send_now);
+                    this.send
+                        .send_data(chunk, false)
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                }
+            }
+        }
+        let written = this.pending_write_plain;
+        this.pending_write_plain = 0;
+        Poll::Ready(Ok(written))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        while !this.write_buf.is_empty() {
+            this.send.reserve_capacity(this.write_buf.len());
+            match this.send.poll_capacity(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "Naive H2 send stream closed",
+                    )));
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Err(std::io::Error::other(e.to_string())));
+                }
+                Poll::Ready(Some(Ok(cap))) => {
+                    let send_now = cap.min(this.write_buf.len());
+                    let chunk = this.write_buf.split_to(send_now);
+                    this.send
+                        .send_data(chunk, false)
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                }
+            }
+        }
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        std::task::ready!(self.as_mut().poll_flush(cx))?;
         let _ = self.get_mut().send.send_data(Bytes::new(), true);
         Poll::Ready(Ok(()))
     }
@@ -217,7 +275,8 @@ impl Outbound for NaiveOutbound {
             .await?;
             let utls = zurvan_tls::UtlsClient::new(zurvan_tls::UtlsClientOptions {
                 alpn: vec![b"h2".to_vec()],
-            });
+            })
+            .with_insecure(self.config.insecure);
             let tls = tokio::time::timeout(
                 self.config.connect_timeout,
                 utls.connect(tcp, &self.config.sni),
@@ -275,6 +334,9 @@ impl Outbound for NaiveOutbound {
                 send,
                 recv: resp.into_body(),
                 read_buf: BytesMut::new(),
+                decoded_buf: BytesMut::new(),
+                write_buf: Bytes::new(),
+                pending_write_plain: 0,
                 padding: use_padding,
                 padded_reads_left: if use_padding { 8 } else { 0 },
                 padded_writes_left: if use_padding { 8 } else { 0 },
@@ -389,10 +451,14 @@ impl Inbound for NaiveInbound {
                                         .and_then(|b64| STANDARD.decode(b64).ok())
                                         .and_then(|raw| String::from_utf8(raw).ok())
                                         .and_then(|pair| {
-                                            users.iter().find_map(|e| {
-                                                (pair == format!("{}:{}", e.key(), e.value()))
-                                                    .then(|| e.key().clone())
-                                            })
+                                            let mut matched = None;
+                                            for e in users.iter() {
+                                                let expected = format!("{}:{}", e.key(), e.value());
+                                                if constant_time_eq(pair.as_bytes(), expected.as_bytes()) {
+                                                    matched = Some(e.key().clone());
+                                                }
+                                            }
+                                            matched
                                         });
                                     if authed_user.is_none() {
                                         let r = http::Response::builder().status(407).body(()).ok();
@@ -402,7 +468,6 @@ impl Inbound for NaiveInbound {
                                         continue;
                                     }
                                 }
-                                let _ = authed_user;
                                 let dest_str = req.uri().to_string();
                                 let Ok(dest) = dest_str.parse::<Address>() else { continue };
                                 let want_pad = req
@@ -422,15 +487,24 @@ impl Inbound for NaiveInbound {
                                     send,
                                     recv: req.into_body(),
                                     read_buf: BytesMut::new(),
+                                    decoded_buf: BytesMut::new(),
+                                    write_buf: Bytes::new(),
+                                    pending_write_plain: 0,
                                     padding: want_pad,
                                     padded_reads_left: if want_pad { 8 } else { 0 },
                                     padded_writes_left: if want_pad { 8 } else { 0 },
                                 };
                                 let h = Arc::clone(&handler);
                                 let c = conn_cancel.clone();
-                                let meta = SessionMeta::new(Network::Tcp, peer, dest, tag.as_str());
+                                let tag_s = tag.clone();
+                                let mut meta = SessionMeta::new(Network::Tcp, peer, dest, tag.as_str());
+                                if let Some(u) = authed_user {
+                                    meta = meta.with_user(u);
+                                }
                                 tokio::spawn(async move {
-                                    let _ = h.handle_tcp(meta, Box::new(stream), c).await;
+                                    if let Err(err) = h.handle_tcp(meta, Box::new(stream), c).await {
+                                        debug!(tag = %tag_s, %peer, error = %err, "Naive session ended");
+                                    }
                                 });
                             }
                         });
@@ -442,10 +516,12 @@ impl Inbound for NaiveInbound {
     }
 }
 
+#[cfg(test)]
 pub async fn naive_padding_roundtrip_helper<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     data: &[u8],
 ) -> Result<Vec<u8>> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let frame = encode_naive_padded_frame(data, 7);
     stream.write_all(&frame).await?;
     stream.flush().await?;

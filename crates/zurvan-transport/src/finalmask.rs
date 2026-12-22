@@ -730,12 +730,22 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MergeStream<S> {
         if !this.unlimited && this.remaining == 0 {
             return Pin::new(&mut this.inner).poll_write(cx, buf);
         }
+        if this.buf.len().saturating_add(buf.len()) >= this.max_bytes {
+            if !this.buf.is_empty() {
+                this.begin_flush();
+                match this.poll_drain_flushing(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Ready(Ok(())) => {}
+                }
+            }
+            return Pin::new(&mut this.inner).poll_write(cx, buf);
+        }
         this.buf.extend_from_slice(buf);
-        if this.buf.len() >= this.max_bytes {
-            this.begin_flush();
-            let _ = this.poll_drain_flushing(cx);
-        } else {
-            this.timer = Some(Box::pin(tokio::time::sleep(this.delay)));
+        if this.timer.is_none() {
+            let mut timer = Box::pin(tokio::time::sleep(this.delay));
+            let _ = timer.as_mut().poll(cx);
+            this.timer = Some(timer);
         }
         Poll::Ready(Ok(buf.len()))
     }
@@ -805,8 +815,9 @@ impl HeaderCustomMask {
 pub struct HeaderCustomStream<S> {
     inner: S,
     mask: HeaderCustomMask,
-    wrote_prefix: bool,
+    prefix_written: usize,
     stripped_prefix: bool,
+    prefix_acc: Vec<u8>,
     read_pending: Vec<u8>,
 }
 
@@ -821,8 +832,9 @@ impl<S> HeaderCustomStream<S> {
         Self {
             inner,
             mask,
-            wrote_prefix: false,
+            prefix_written: 0,
             stripped_prefix: false,
+            prefix_acc: Vec::new(),
             read_pending: Vec::new(),
         }
     }
@@ -837,33 +849,54 @@ impl<S: AsyncRead + Unpin> AsyncRead for HeaderCustomStream<S> {
         let this = &mut *self;
         if !this.read_pending.is_empty() {
             let take = this.read_pending.len().min(buf.remaining());
-            buf.put_slice(&this.read_pending.drain(..take).collect::<Vec<_>>());
+            let drained: Vec<u8> = this.read_pending.drain(..take).collect();
+            buf.put_slice(&drained);
             return Poll::Ready(Ok(()));
         }
         if this.stripped_prefix || this.mask.server_prefix.is_empty() {
             this.stripped_prefix = true;
             return Pin::new(&mut this.inner).poll_read(cx, buf);
         }
-        let mut tmp = vec![0_u8; this.mask.server_prefix.len() + buf.remaining().min(4096)];
-        let mut rbuf = ReadBuf::new(&mut tmp);
-        match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Ready(Ok(())) => {
-                let filled = rbuf.filled();
-                if filled.is_empty() {
-                    return Poll::Ready(Ok(()));
+        let need = this.mask.server_prefix.len();
+        while this.prefix_acc.len() < need {
+            let mut tmp = vec![0_u8; need - this.prefix_acc.len()];
+            let mut rbuf = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let filled = rbuf.filled();
+                    if filled.is_empty() {
+                        if this.prefix_acc.is_empty() {
+                            return Poll::Ready(Ok(()));
+                        }
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "EOF before full header-custom server prefix",
+                        )));
+                    }
+                    this.prefix_acc.extend_from_slice(filled);
                 }
-                this.stripped_prefix = true;
-                let rest = this.mask.unwrap_inbound(filled).unwrap_or(filled);
-                let take = rest.len().min(buf.remaining());
-                buf.put_slice(&rest[..take]);
-                if take < rest.len() {
-                    this.read_pending.extend_from_slice(&rest[take..]);
-                }
-                Poll::Ready(Ok(()))
             }
         }
+        let Some(rest) = this.mask.unwrap_inbound(&this.prefix_acc) else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "header-custom server prefix mismatch",
+            )));
+        };
+        let rest_owned = rest.to_vec();
+        this.prefix_acc.clear();
+        this.stripped_prefix = true;
+        if !rest_owned.is_empty() {
+            let take = rest_owned.len().min(buf.remaining());
+            buf.put_slice(&rest_owned[..take]);
+            if take < rest_owned.len() {
+                this.read_pending.extend_from_slice(&rest_owned[take..]);
+            }
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
     }
 }
 
@@ -874,15 +907,19 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for HeaderCustomStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        if !this.wrote_prefix && !this.mask.client_prefix.is_empty() {
-            let wrapped = this.mask.wrap_outbound(buf);
-            match Pin::new(&mut this.inner).poll_write(cx, &wrapped) {
+        while this.prefix_written < this.mask.client_prefix.len() {
+            match Pin::new(&mut this.inner)
+                .poll_write(cx, &this.mask.client_prefix[this.prefix_written..])
+            {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(n)) => {
-                    this.wrote_prefix = true;
-                    return Poll::Ready(Ok(n.saturating_sub(this.mask.client_prefix.len()).max(1).min(buf.len())));
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero sending header-custom prefix",
+                    )));
                 }
+                Poll::Ready(Ok(n)) => this.prefix_written += n,
             }
         }
         Pin::new(&mut this.inner).poll_write(cx, buf)
@@ -904,6 +941,11 @@ pub struct SudokuStream<S> {
     mask: SudokuMask,
     write_pos: usize,
     read_pos: usize,
+    write_pending: Vec<u8>,
+    write_pending_pos: usize,
+    write_plain_pending: usize,
+    read_raw_pending: Vec<u8>,
+    read_plain_pending: Vec<u8>,
 }
 
 impl<S: std::fmt::Debug> std::fmt::Debug for SudokuStream<S> {
@@ -919,6 +961,11 @@ impl<S> SudokuStream<S> {
             mask,
             write_pos: 0,
             read_pos: 0,
+            write_pending: Vec::new(),
+            write_pending_pos: 0,
+            write_plain_pending: 0,
+            read_raw_pending: Vec::new(),
+            read_plain_pending: Vec::new(),
         }
     }
 }
@@ -930,17 +977,56 @@ impl<S: AsyncRead + Unpin> AsyncRead for SudokuStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        let before = buf.filled().len();
-        match Pin::new(&mut this.inner).poll_read(cx, buf) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Ready(Ok(())) => {
-                let slice = &mut buf.filled_mut()[before..];
-                for b in slice.iter_mut() {
-                    *b ^= this.mask.key[this.read_pos % 32];
-                    this.read_pos = this.read_pos.wrapping_add(1);
+        loop {
+            if !this.read_plain_pending.is_empty() {
+                let take = this.read_plain_pending.len().min(buf.remaining());
+                let drained: Vec<u8> = this.read_plain_pending.drain(..take).collect();
+                buf.put_slice(&drained);
+                return Poll::Ready(Ok(()));
+            }
+            let max_raw = if this.mask.ascii_bias {
+                (buf.remaining().max(1) * 2).min(16 * 1024)
+            } else {
+                buf.remaining().clamp(1, 16 * 1024)
+            };
+            let mut tmp = vec![0_u8; max_raw];
+            let mut rbuf = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let filled = rbuf.filled();
+                    if filled.is_empty() {
+                        if this.read_raw_pending.is_empty() {
+                            return Poll::Ready(Ok(()));
+                        }
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "truncated sudoku ASCII pair at EOF",
+                        )));
+                    }
+                    this.read_raw_pending.extend_from_slice(filled);
+                    let dec_len = if this.mask.ascii_bias {
+                        this.read_raw_pending.len() & !1
+                    } else {
+                        this.read_raw_pending.len()
+                    };
+                    if dec_len == 0 {
+                        continue;
+                    }
+                    let chunk: Vec<u8> = this.read_raw_pending.drain(..dec_len).collect();
+                    let decoded = match this.mask.decode_at(&chunk, this.read_pos) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                e.to_string(),
+                            )));
+                        }
+                    };
+                    this.read_pos = this.read_pos.wrapping_add(decoded.len());
+                    this.read_plain_pending.extend_from_slice(&decoded);
                 }
-                Poll::Ready(Ok(()))
             }
         }
     }
@@ -953,25 +1039,70 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SudokuStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        let mut masked = Vec::with_capacity(buf.len());
-        for (i, &b) in buf.iter().enumerate() {
-            masked.push(b ^ this.mask.key[(this.write_pos + i) % 32]);
+        if this.write_pending.is_empty() {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let take = buf.len().min(16 * 1024);
+            this.write_pending = this.mask.encode_at(&buf[..take], this.write_pos);
+            this.write_pending_pos = 0;
+            this.write_plain_pending = take;
         }
-        match Pin::new(&mut this.inner).poll_write(cx, &masked) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Ready(Ok(n)) => {
-                this.write_pos = this.write_pos.wrapping_add(n);
-                Poll::Ready(Ok(n))
+        while this.write_pending_pos < this.write_pending.len() {
+            match Pin::new(&mut this.inner)
+                .poll_write(cx, &this.write_pending[this.write_pending_pos..])
+            {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero in sudoku finalmask",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => this.write_pending_pos += n,
             }
         }
+        this.write_pending.clear();
+        this.write_pending_pos = 0;
+        let written = this.write_plain_pending;
+        this.write_plain_pending = 0;
+        this.write_pos = this.write_pos.wrapping_add(written);
+        Poll::Ready(Ok(written))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let this = &mut *self;
+        while this.write_pending_pos < this.write_pending.len() {
+            match Pin::new(&mut this.inner)
+                .poll_write(cx, &this.write_pending[this.write_pending_pos..])
+            {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero flushing sudoku finalmask",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => this.write_pending_pos += n,
+            }
+        }
+        if this.write_plain_pending > 0 {
+            this.write_pos = this.write_pos.wrapping_add(this.write_plain_pending);
+            this.write_plain_pending = 0;
+        }
+        this.write_pending.clear();
+        this.write_pending_pos = 0;
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.as_mut().poll_flush(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -994,9 +1125,18 @@ impl SudokuMask {
     }
 
     pub fn encode(&self, data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(data.len() * 2);
+        self.encode_at(data, 0)
+    }
+
+    fn encode_at(&self, data: &[u8], offset: usize) -> Vec<u8> {
+        let cap = if self.ascii_bias {
+            data.len() * 2
+        } else {
+            data.len()
+        };
+        let mut out = Vec::with_capacity(cap);
         for (i, &b) in data.iter().enumerate() {
-            let k = self.key[i % 32];
+            let k = self.key[offset.wrapping_add(i) % 32];
             let x = b ^ k;
             if self.ascii_bias {
                 out.push(0x41 + (x >> 4));
@@ -1009,6 +1149,10 @@ impl SudokuMask {
     }
 
     pub fn decode(&self, data: &[u8]) -> Result<Vec<u8>> {
+        self.decode_at(data, 0)
+    }
+
+    fn decode_at(&self, data: &[u8], offset: usize) -> Result<Vec<u8>> {
         if self.ascii_bias {
             if !data.len().is_multiple_of(2) {
                 return Err(ZurvanError::Protocol("sudoku masked payload odd length".into()));
@@ -1019,14 +1163,14 @@ impl SudokuMask {
                     return Err(ZurvanError::Protocol("invalid sudoku ASCII nibble".into()));
                 }
                 let x = ((pair[0] - 0x41) << 4) | (pair[1] - 0x61);
-                out.push(x ^ self.key[i % 32]);
+                out.push(x ^ self.key[offset.wrapping_add(i) % 32]);
             }
             Ok(out)
         } else {
             Ok(data
                 .iter()
                 .enumerate()
-                .map(|(i, &b)| b ^ self.key[i % 32])
+                .map(|(i, &b)| b ^ self.key[offset.wrapping_add(i) % 32])
                 .collect())
         }
     }

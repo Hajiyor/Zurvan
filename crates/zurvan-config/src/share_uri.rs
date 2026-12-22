@@ -17,6 +17,143 @@ fn uri_err(msg: impl Into<String>) -> ConfigError {
     }])
 }
 
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn push_tls_query(tls: &TlsClientConfig, q: &mut Vec<String>, include_security: bool) {
+    if let Some(r) = &tls.reality
+        && r.enabled
+    {
+        if include_security {
+            q.push("security=reality".to_owned());
+        }
+        q.push(format!("pbk={}", percent_encode(&r.public_key)));
+        if let Some(sid) = &r.short_id {
+            q.push(format!("sid={}", percent_encode(sid.expose())));
+        }
+    } else if include_security && tls.enabled {
+        q.push("security=tls".to_owned());
+    }
+    if let Some(sni) = &tls.server_name {
+        q.push(format!("sni={}", percent_encode(sni)));
+    }
+    if !tls.alpn.is_empty() {
+        q.push(format!("alpn={}", percent_encode(&tls.alpn.join(","))));
+    }
+    if let Some(fp) = &tls.fingerprint {
+        q.push(format!("fp={}", percent_encode(fp)));
+    }
+    if tls.insecure {
+        q.push("insecure=1".to_owned());
+    }
+    if tls.ech {
+        q.push("ech=1".to_owned());
+    }
+}
+
+fn push_transport_query(transport: &TransportConfig, q: &mut Vec<String>) {
+    match transport {
+        TransportConfig::Ws {
+            path,
+            host,
+            early_data_header,
+            max_early_data,
+        } => {
+            q.push("type=ws".to_owned());
+            if let Some(p) = path {
+                q.push(format!("path={}", percent_encode(p)));
+            }
+            if let Some(h) = host {
+                q.push(format!("host={}", percent_encode(h)));
+            }
+            if let Some(edh) = early_data_header {
+                q.push(format!("edh={}", percent_encode(edh)));
+            }
+            if let Some(ed) = max_early_data {
+                q.push(format!("ed={ed}"));
+            }
+        }
+        TransportConfig::HttpUpgrade { path, host } => {
+            q.push("type=httpupgrade".to_owned());
+            if let Some(p) = path {
+                q.push(format!("path={}", percent_encode(p)));
+            }
+            if let Some(h) = host {
+                q.push(format!("host={}", percent_encode(h)));
+            }
+        }
+        TransportConfig::Grpc { service_name } => {
+            q.push("type=grpc".to_owned());
+            if let Some(sn) = service_name {
+                q.push(format!("serviceName={}", percent_encode(sn)));
+            }
+        }
+        TransportConfig::Xhttp {
+            path,
+            host,
+            mode,
+            ..
+        } => {
+            q.push("type=xhttp".to_owned());
+            if let Some(p) = path {
+                q.push(format!("path={}", percent_encode(p)));
+            }
+            if let Some(h) = host {
+                q.push(format!("host={}", percent_encode(h)));
+            }
+            if let Some(m) = mode {
+                q.push(format!("mode={}", percent_encode(m)));
+            }
+        }
+        TransportConfig::TcpHttp { path, host } => {
+            q.push("type=tcp".to_owned());
+            q.push("headerType=http".to_owned());
+            if let Some(p) = path {
+                q.push(format!("path={}", percent_encode(p)));
+            }
+            if let Some(h) = host {
+                q.push(format!("host={}", percent_encode(h)));
+            }
+        }
+        TransportConfig::Mkcp { seed, .. } => {
+            q.push("type=mkcp".to_owned());
+            if let Some(s) = seed {
+                q.push(format!("seed={}", percent_encode(s)));
+            }
+        }
+        TransportConfig::Meek { url, host, path } => {
+            q.push("type=meek".to_owned());
+            if let Some(u) = url {
+                q.push(format!("url={}", percent_encode(u)));
+            }
+            if let Some(h) = host {
+                q.push(format!("host={}", percent_encode(h)));
+            }
+            if let Some(p) = path {
+                q.push(format!("path={}", percent_encode(p)));
+            }
+        }
+    }
+}
+
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -113,9 +250,43 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
     let authority_clean = authority_part.trim_end_matches('/');
     let params = parse_query(query_str);
 
-    let (userinfo_raw, host_port) = authority_clean
-        .rsplit_once('@')
-        .ok_or_else(|| uri_err("missing userinfo@host:port"))?;
+    let (userinfo_raw, host_port) = match authority_clean.rsplit_once('@') {
+        Some((u, hp)) => (u, hp),
+        None if scheme_lc == "ss" => {
+            let decoded = decode_b64_flex(authority_clean)
+                .ok_or_else(|| uri_err("invalid legacy base64 ss:// URI"))?;
+            let (cred, hp) = decoded
+                .rsplit_once('@')
+                .ok_or_else(|| uri_err("legacy ss:// URI missing method:pass@host:port"))?;
+            let (method, password) = cred
+                .split_once(':')
+                .ok_or_else(|| uri_err("ss:// userinfo must decode to method:password"))?;
+            let (server, server_port) = split_host_port(hp)?;
+            let tag = frag
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("ss-{server}-{server_port}"));
+            return Ok(OutboundConfig {
+                tag,
+                detour: None,
+                sockopt: None,
+                finalmask: None,
+                settings: OutboundSettings::Shadowsocks {
+                    server,
+                    server_port,
+                    method: method.to_owned(),
+                    password: SecretString::new(password),
+                },
+            });
+        }
+        None if matches!(
+            scheme_lc.as_str(),
+            "socks" | "socks5" | "http" | "https" | "wireguard" | "wg" | "hysteria"
+        ) =>
+        {
+            ("", authority_clean)
+        }
+        None => return Err(uri_err("missing userinfo@host:port")),
+    };
     let (server, server_port) = match split_host_port(host_port) {
         Ok(pair) => pair,
         Err(_) if scheme_lc == "ssh" && !host_port.is_empty() => {
@@ -158,9 +329,10 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
             server_name: params.get("sni").cloned(),
             alpn,
             fingerprint: params.get("fp").cloned(),
-            insecure: params
-                .get("insecure")
-                .is_some_and(|v| v == "1" || v == "true"),
+            insecure: ["insecure", "allowinsecure", "allow_insecure", "skip-cert-verify"]
+                .iter()
+                .find_map(|k| params.get(*k))
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             ech: params.get("ech").is_some_and(|v| v == "1" || v == "true"),
             reality,
         })
@@ -194,14 +366,26 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
                 host: params.get("host").cloned(),
             }),
             Some("grpc") => Some(TransportConfig::Grpc {
-                service_name: params
-                    .get("serviceName")
-                    .or_else(|| params.get("servicename"))
-                    .cloned(),
+                service_name: params.get("servicename").cloned(),
             }),
             Some("http") => Some(TransportConfig::TcpHttp {
                 path: params.get("path").cloned(),
                 host: params.get("host").cloned(),
+            }),
+            Some("mkcp" | "kcp") => Some(TransportConfig::Mkcp {
+                mtu: params.get("mtu").and_then(|v| v.parse().ok()),
+                tti_ms: params.get("tti").and_then(|v| v.parse().ok()),
+                uplink_capacity_mbps: None,
+                downlink_capacity_mbps: None,
+                congestion: params
+                    .get("congestion")
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+                seed: params.get("seed").cloned(),
+            }),
+            Some("meek") => Some(TransportConfig::Meek {
+                url: params.get("url").cloned(),
+                host: params.get("host").cloned(),
+                path: params.get("path").cloned(),
             }),
             Some("tcp" | "raw") | None
                 if params
@@ -330,18 +514,98 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
                 username: u,
                 password: p,
                 tls: if scheme_lc == "https" {
-                    Some(TlsClientConfig {
-                        enabled: true,
-                        server_name: None,
-                        alpn: Vec::new(),
-                        fingerprint: None,
-                        insecure: false,
-                        ech: false,
-                        reality: None,
-                    })
+                    build_tls(true)
                 } else {
                     None
                 },
+            }
+        }
+        "wireguard" | "wg" => {
+            let private_key = if userinfo_raw.is_empty() {
+                SecretString::new(
+                    params
+                        .get("private_key")
+                        .or_else(|| params.get("secretkey"))
+                        .cloned()
+                        .unwrap_or_default(),
+                )
+            } else {
+                SecretString::new(percent_decode(userinfo_raw))
+            };
+            let peer_public_key = params
+                .get("publickey")
+                .or_else(|| params.get("peer_public_key"))
+                .cloned()
+                .unwrap_or_default();
+            let local_address = params
+                .get("address")
+                .or_else(|| params.get("local_address"))
+                .map(|s| {
+                    s.split(',')
+                        .filter_map(|p| p.trim().parse().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            OutboundSettings::WireGuard {
+                server,
+                server_port,
+                private_key,
+                peer_public_key,
+                pre_shared_key: params
+                    .get("psk")
+                    .or_else(|| params.get("pre_shared_key"))
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .map(SecretString::new),
+                local_address,
+                mtu: params.get("mtu").and_then(|v| v.parse().ok()),
+            }
+        }
+        "hysteria" => OutboundSettings::Hysteria1 {
+            server,
+            server_port,
+            sni: params
+                .get("peer")
+                .or_else(|| params.get("sni"))
+                .cloned(),
+            auth_str: params
+                .get("auth")
+                .cloned()
+                .or_else(|| (!userinfo_raw.is_empty()).then(|| percent_decode(userinfo_raw)))
+                .map(SecretString::new),
+            obfs: params
+                .get("obfs")
+                .or_else(|| params.get("obfsparam"))
+                .cloned()
+                .map(SecretString::new),
+            up_mbps: params.get("upmbps").and_then(|v| v.parse().ok()),
+            down_mbps: params.get("downmbps").and_then(|v| v.parse().ok()),
+            insecure: ["insecure", "allowinsecure", "allow_insecure", "skip-cert-verify"]
+                .iter()
+                .find_map(|k| params.get(*k))
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+        },
+        "shadowtls" => OutboundSettings::ShadowTls {
+            server,
+            server_port,
+            password: SecretString::new(percent_decode(userinfo_raw)),
+            sni: params.get("sni").cloned(),
+            version: params.get("version").and_then(|v| v.parse().ok()),
+        },
+        "mieru" => {
+            let decoded = percent_decode(userinfo_raw);
+            let (username, password) = decoded
+                .split_once(':')
+                .ok_or_else(|| uri_err("mieru:// userinfo must be username:password"))?;
+            OutboundSettings::Mieru {
+                server,
+                server_port,
+                username: username.to_owned(),
+                password: SecretString::new(password),
+                mtu: params
+                    .get("mtu")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1400),
             }
         }
         "ssh" => {
@@ -448,7 +712,11 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
 
 #[allow(clippy::too_many_lines)]
 fn parse_vmess_uri(b64_payload: &str) -> Result<OutboundConfig, ConfigError> {
-    let json_str = decode_b64_flex(b64_payload)
+    let (clean_b64, frag_tag) = match b64_payload.split_once('#') {
+        Some((a, f)) => (a, Some(percent_decode(f).trim().to_owned())),
+        None => (b64_payload, None),
+    };
+    let json_str = decode_b64_flex(clean_b64)
         .ok_or_else(|| uri_err("vmess:// payload is not valid Base64 UTF-8"))?;
     let v: serde_json::Value = serde_json::from_str(&json_str)
         .map_err(|e| uri_err(format!("vmess:// payload is not valid JSON: {e}")))?;
@@ -480,7 +748,9 @@ fn parse_vmess_uri(b64_payload: &str) -> Result<OutboundConfig, ConfigError> {
         .get("ps")
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.is_empty())
-        .map_or_else(|| format!("vmess-{server}-{server_port}"), str::to_owned);
+        .map(str::to_owned)
+        .or_else(|| frag_tag.filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| format!("vmess-{server}-{server_port}"));
 
     let tls_enabled = v
         .get("tls")
@@ -593,29 +863,22 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
             server_port,
             uuid,
             flow,
+            encryption,
             tls,
-            ..
+            transport,
         } => {
             let mut q = Vec::new();
             if let Some(f) = flow {
-                q.push(format!("flow={f}"));
+                q.push(format!("flow={}", percent_encode(f)));
+            }
+            if let Some(enc) = encryption {
+                q.push(format!("encryption={}", percent_encode(enc.expose())));
             }
             if let Some(t) = tls {
-                if let Some(r) = &t.reality {
-                    q.push("security=reality".to_owned());
-                    q.push(format!("pbk={}", r.public_key));
-                    if let Some(sid) = &r.short_id {
-                        q.push(format!("sid={}", sid.expose()));
-                    }
-                } else if t.enabled {
-                    q.push("security=tls".to_owned());
-                }
-                if let Some(sni) = &t.server_name {
-                    q.push(format!("sni={sni}"));
-                }
-                if let Some(fp) = &t.fingerprint {
-                    q.push(format!("fp={fp}"));
-                }
+                push_tls_query(t, &mut q, true);
+            }
+            if let Some(tr) = transport {
+                push_transport_query(tr, &mut q);
             }
             let qs = if q.is_empty() {
                 String::new()
@@ -623,9 +886,10 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
                 format!("?{}", q.join("&"))
             };
             Ok(format!(
-                "vless://{}@{server}:{server_port}{qs}#{}",
-                uuid.expose(),
-                outbound.tag
+                "vless://{}@{}{qs}#{}",
+                percent_encode(uuid.expose()),
+                format_host_port(server, *server_port),
+                percent_encode(&outbound.tag)
             ))
         }
         OutboundSettings::Tailscale {
@@ -637,9 +901,9 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
             exit_node,
             exit_node_allow_lan_access,
             accept_routes,
+            udp_timeout_secs,
             derp_url,
             derp_only,
-            ..
         } => {
             let raw_url = control_url
                 .as_deref()
@@ -660,13 +924,16 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
                 q.push(format!("scheme={s}"));
             }
             if let Some(en) = exit_node {
-                q.push(format!("exit_node={en}"));
+                q.push(format!("exit_node={}", percent_encode(en)));
             }
             if let Some(hn) = hostname {
-                q.push(format!("hostname={hn}"));
+                q.push(format!("hostname={}", percent_encode(hn)));
             }
             if let Some(sd) = state_dir {
-                q.push(format!("state_dir={}", sd.display()));
+                q.push(format!(
+                    "state_dir={}",
+                    percent_encode(&sd.display().to_string())
+                ));
             }
             if *ephemeral {
                 q.push("ephemeral=1".to_owned());
@@ -677,14 +944,17 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
             if *accept_routes {
                 q.push("accept_routes=1".to_owned());
             }
+            if let Some(ut) = udp_timeout_secs {
+                q.push(format!("udp_timeout={ut}"));
+            }
             if let Some(du) = derp_url {
-                q.push(format!("derp_url={du}"));
+                q.push(format!("derp_url={}", percent_encode(du)));
             }
             if *derp_only {
                 q.push("derp_only=1".to_owned());
             }
             if let Some(det) = &outbound.detour {
-                q.push(format!("detour={det}"));
+                q.push(format!("detour={}", percent_encode(det)));
             }
             let qs = if q.is_empty() {
                 String::new()
@@ -693,27 +963,44 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
             };
             let auth = auth_key.as_ref().map_or("", SecretString::expose);
             Ok(format!(
-                "tailscale://{auth}@{host_part}{qs}#{}",
-                outbound.tag
+                "tailscale://{}@{host_part}{qs}#{}",
+                percent_encode(auth),
+                percent_encode(&outbound.tag)
             ))
         }
         OutboundSettings::Hysteria2 {
             server,
             server_port,
             password,
+            up_mbps,
+            down_mbps,
             obfs,
+            ports,
+            hop_interval,
             tls,
-            ..
         } => {
             let mut q = Vec::new();
-            if let Some(t) = tls
-                && let Some(sni) = &t.server_name
-            {
-                q.push(format!("sni={sni}"));
+            if let Some(t) = tls {
+                push_tls_query(t, &mut q, false);
             }
             if let Some(o) = obfs {
-                q.push(format!("obfs={}", o.kind));
-                q.push(format!("obfs-password={}", o.password.expose()));
+                q.push(format!("obfs={}", percent_encode(&o.kind)));
+                q.push(format!(
+                    "obfs-password={}",
+                    percent_encode(o.password.expose())
+                ));
+            }
+            if let Some(up) = up_mbps {
+                q.push(format!("upmbps={up}"));
+            }
+            if let Some(down) = down_mbps {
+                q.push(format!("downmbps={down}"));
+            }
+            if let Some(p) = ports {
+                q.push(format!("mport={}", percent_encode(p)));
+            }
+            if let Some(hi) = hop_interval {
+                q.push(format!("hop_interval={hi}"));
             }
             let qs = if q.is_empty() {
                 String::new()
@@ -721,9 +1008,10 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
                 format!("?{}", q.join("&"))
             };
             Ok(format!(
-                "hy2://{}@{server}:{server_port}{qs}#{}",
-                password.expose(),
-                outbound.tag
+                "hy2://{}@{}{qs}#{}",
+                percent_encode(password.expose()),
+                format_host_port(server, *server_port),
+                percent_encode(&outbound.tag)
             ))
         }
         OutboundSettings::Tuic {
@@ -736,12 +1024,10 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
         } => {
             let mut q = Vec::new();
             if let Some(cc) = congestion_control {
-                q.push(format!("congestion_control={cc}"));
+                q.push(format!("congestion_control={}", percent_encode(cc)));
             }
-            if let Some(t) = tls
-                && let Some(sni) = &t.server_name
-            {
-                q.push(format!("sni={sni}"));
+            if let Some(t) = tls {
+                push_tls_query(t, &mut q, false);
             }
             let qs = if q.is_empty() {
                 String::new()
@@ -749,10 +1035,11 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
                 format!("?{}", q.join("&"))
             };
             Ok(format!(
-                "tuic://{}:{}@{server}:{server_port}{qs}#{}",
-                uuid.expose(),
-                password.expose(),
-                outbound.tag
+                "tuic://{}:{}@{}{qs}#{}",
+                percent_encode(uuid.expose()),
+                percent_encode(password.expose()),
+                format_host_port(server, *server_port),
+                percent_encode(&outbound.tag)
             ))
         }
         OutboundSettings::Shadowsocks {
@@ -764,8 +1051,9 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
             let cred = format!("{method}:{}", password.expose());
             let b64 = URL_SAFE_NO_PAD.encode(cred.as_bytes());
             Ok(format!(
-                "ss://{b64}@{server}:{server_port}#{}",
-                outbound.tag
+                "ss://{b64}@{}#{}",
+                format_host_port(server, *server_port),
+                percent_encode(&outbound.tag)
             ))
         }
         OutboundSettings::Trojan {
@@ -773,16 +1061,26 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
             server_port,
             password,
             tls,
-            ..
+            transport,
         } => {
-            let qs = tls
-                .as_ref()
-                .and_then(|t| t.server_name.as_ref())
-                .map_or_else(String::new, |sni| format!("?sni={sni}"));
+            let mut q = Vec::new();
+            if let Some(t) = tls {
+                let has_reality = t.reality.as_ref().is_some_and(|r| r.enabled);
+                push_tls_query(t, &mut q, has_reality);
+            }
+            if let Some(tr) = transport {
+                push_transport_query(tr, &mut q);
+            }
+            let qs = if q.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", q.join("&"))
+            };
             Ok(format!(
-                "trojan://{}@{server}:{server_port}{qs}#{}",
-                password.expose(),
-                outbound.tag
+                "trojan://{}@{}{qs}#{}",
+                percent_encode(password.expose()),
+                format_host_port(server, *server_port),
+                percent_encode(&outbound.tag)
             ))
         }
         OutboundSettings::AnyTls {
@@ -791,16 +1089,193 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
             password,
             tls,
         } => {
-            let qs = tls
-                .as_ref()
-                .and_then(|t| t.server_name.as_ref())
-                .map_or_else(String::new, |sni| format!("?sni={sni}"));
+            let mut q = Vec::new();
+            if let Some(t) = tls {
+                let has_reality = t.reality.as_ref().is_some_and(|r| r.enabled);
+                push_tls_query(t, &mut q, has_reality);
+            }
+            let qs = if q.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", q.join("&"))
+            };
             Ok(format!(
-                "anytls://{}@{server}:{server_port}{qs}#{}",
-                password.expose(),
-                outbound.tag
+                "anytls://{}@{}{qs}#{}",
+                percent_encode(password.expose()),
+                format_host_port(server, *server_port),
+                percent_encode(&outbound.tag)
             ))
         }
+        OutboundSettings::Socks {
+            server,
+            server_port,
+            username,
+            password,
+        } => {
+            let hp = format_host_port(server, *server_port);
+            let auth = match (username, password) {
+                (Some(u), Some(p)) => format!(
+                    "{}:{}@",
+                    percent_encode(u),
+                    percent_encode(p.expose())
+                ),
+                (Some(u), None) => format!("{}@", percent_encode(u)),
+                _ => String::new(),
+            };
+            Ok(format!("socks5://{auth}{hp}#{}", percent_encode(&outbound.tag)))
+        }
+        OutboundSettings::Http {
+            server,
+            server_port,
+            username,
+            password,
+            tls,
+        } => {
+            let scheme = if tls.as_ref().is_some_and(|t| t.enabled) {
+                "https"
+            } else {
+                "http"
+            };
+            let hp = format_host_port(server, *server_port);
+            let auth = match (username, password) {
+                (Some(u), Some(p)) => format!(
+                    "{}:{}@",
+                    percent_encode(u),
+                    percent_encode(p.expose())
+                ),
+                (Some(u), None) => format!("{}@", percent_encode(u)),
+                _ => String::new(),
+            };
+            let mut q = Vec::new();
+            if let Some(t) = tls
+                && t.enabled
+            {
+                push_tls_query(t, &mut q, false);
+            }
+            let qs = if q.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", q.join("&"))
+            };
+            Ok(format!(
+                "{scheme}://{auth}{hp}{qs}#{}",
+                percent_encode(&outbound.tag)
+            ))
+        }
+        OutboundSettings::WireGuard {
+            server,
+            server_port,
+            private_key,
+            peer_public_key,
+            pre_shared_key,
+            local_address,
+            mtu,
+        } => {
+            let mut q = Vec::new();
+            if !peer_public_key.is_empty() {
+                q.push(format!("publickey={}", percent_encode(peer_public_key)));
+            }
+            if let Some(psk) = pre_shared_key {
+                q.push(format!("psk={}", percent_encode(psk.expose())));
+            }
+            if !local_address.is_empty() {
+                let addrs: Vec<String> = local_address.iter().map(ToString::to_string).collect();
+                q.push(format!("address={}", percent_encode(&addrs.join(","))));
+            }
+            if let Some(m) = mtu {
+                q.push(format!("mtu={m}"));
+            }
+            let qs = if q.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", q.join("&"))
+            };
+            Ok(format!(
+                "wg://{}@{}{qs}#{}",
+                percent_encode(private_key.expose()),
+                format_host_port(server, *server_port),
+                percent_encode(&outbound.tag)
+            ))
+        }
+        OutboundSettings::Hysteria1 {
+            server,
+            server_port,
+            sni,
+            auth_str,
+            obfs,
+            up_mbps,
+            down_mbps,
+            insecure,
+        } => {
+            let mut q = Vec::new();
+            if let Some(s) = sni {
+                q.push(format!("peer={}", percent_encode(s)));
+            }
+            if let Some(a) = auth_str {
+                q.push(format!("auth={}", percent_encode(a.expose())));
+            }
+            if let Some(o) = obfs {
+                q.push(format!("obfs={}", percent_encode(o.expose())));
+            }
+            if let Some(up) = up_mbps {
+                q.push(format!("upmbps={up}"));
+            }
+            if let Some(down) = down_mbps {
+                q.push(format!("downmbps={down}"));
+            }
+            if *insecure {
+                q.push("insecure=1".to_owned());
+            }
+            let qs = if q.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", q.join("&"))
+            };
+            Ok(format!(
+                "hysteria://{}{qs}#{}",
+                format_host_port(server, *server_port),
+                percent_encode(&outbound.tag)
+            ))
+        }
+        OutboundSettings::ShadowTls {
+            server,
+            server_port,
+            password,
+            sni,
+            version,
+        } => {
+            let mut q = Vec::new();
+            if let Some(s) = sni {
+                q.push(format!("sni={}", percent_encode(s)));
+            }
+            if let Some(v) = version {
+                q.push(format!("version={v}"));
+            }
+            let qs = if q.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", q.join("&"))
+            };
+            Ok(format!(
+                "shadowtls://{}@{}{qs}#{}",
+                percent_encode(password.expose()),
+                format_host_port(server, *server_port),
+                percent_encode(&outbound.tag)
+            ))
+        }
+        OutboundSettings::Mieru {
+            server,
+            server_port,
+            username,
+            password,
+            mtu,
+        } => Ok(format!(
+            "mieru://{}:{}@{}?mtu={mtu}#{}",
+            percent_encode(username),
+            percent_encode(password.expose()),
+            format_host_port(server, *server_port),
+            percent_encode(&outbound.tag)
+        )),
         OutboundSettings::Ssh {
             server,
             server_port,
@@ -820,22 +1295,22 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
                 q.push(format!("pk={}", URL_SAFE_NO_PAD.encode(pk.expose().as_bytes())));
             }
             if let Some(path) = private_key_path {
-                q.push(format!("private_key_path={path}"));
+                q.push(format!("private_key_path={}", percent_encode(path)));
             }
             if let Some(pass) = private_key_passphrase {
-                q.push(format!("passphrase={}", pass.expose()));
+                q.push(format!("passphrase={}", percent_encode(pass.expose())));
             }
             if !host_key.is_empty() {
-                q.push(format!("host_key={}", host_key.join(",")));
+                q.push(format!("host_key={}", percent_encode(&host_key.join(","))));
             }
             if !host_key_algorithms.is_empty() {
                 q.push(format!(
                     "host_key_algorithms={}",
-                    host_key_algorithms.join(",")
+                    percent_encode(&host_key_algorithms.join(","))
                 ));
             }
             if let Some(cv) = client_version {
-                q.push(format!("client_version={cv}"));
+                q.push(format!("client_version={}", percent_encode(cv)));
             }
             if let Some(interval) = keepalive_interval_secs {
                 q.push(format!("keepalive={interval}"));
@@ -849,12 +1324,13 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
                 format!("?{}", q.join("&"))
             };
             let userinfo = match password {
-                Some(p) => format!("{user}:{}", p.expose()),
-                None => user.clone(),
+                Some(p) => format!("{}:{}", percent_encode(user), percent_encode(p.expose())),
+                None => percent_encode(user),
             };
             Ok(format!(
-                "ssh://{userinfo}@{server}:{server_port}{qs}#{}",
-                outbound.tag
+                "ssh://{userinfo}@{}{qs}#{}",
+                format_host_port(server, *server_port),
+                percent_encode(&outbound.tag)
             ))
         }
         OutboundSettings::DnsTunnel {
@@ -877,16 +1353,16 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
         } => {
             let mut q = Vec::new();
             if let Some(tok) = auth_token {
-                q.push(format!("token={}", tok.expose()));
+                q.push(format!("token={}", percent_encode(tok.expose())));
             }
             if let Some(pk) = pubkey {
-                q.push(format!("pubkey={pk}"));
+                q.push(format!("pubkey={}", percent_encode(pk)));
             }
             if !resolvers.is_empty() {
-                q.push(format!("resolvers={}", resolvers.join(",")));
+                q.push(format!("resolvers={}", percent_encode(&resolvers.join(","))));
             }
             if let Some(rt) = record_type {
-                q.push(format!("record-type={rt}"));
+                q.push(format!("record-type={}", percent_encode(rt)));
             }
             if let Some(cid) = clientid_size {
                 q.push(format!("clientid-size={cid}"));
@@ -898,22 +1374,22 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
                 q.push("dnstt-compat=1".to_owned());
             }
             if let Some(c) = cert {
-                q.push(format!("cert={c}"));
+                q.push(format!("cert={}", percent_encode(c)));
             }
             if let Some(a) = alpn {
-                q.push(format!("alpn={a}"));
+                q.push(format!("alpn={}", percent_encode(a)));
             }
             if let Some(s) = sni {
-                q.push(format!("sni={s}"));
+                q.push(format!("sni={}", percent_encode(s)));
             }
             if let Some(mk) = mkey {
-                q.push(format!("mkey={}", mk.expose()));
+                q.push(format!("mkey={}", percent_encode(mk.expose())));
             }
             if let Some(enc) = encryption {
-                q.push(format!("encryption={enc}"));
+                q.push(format!("encryption={}", percent_encode(enc)));
             }
             if let Some(sc) = schedule {
-                q.push(format!("schedule={sc}"));
+                q.push(format!("schedule={}", percent_encode(sc)));
             }
             let qs = if q.is_empty() {
                 String::new()
@@ -924,7 +1400,7 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
             Ok(format!(
                 "dnst://{domain}/{}/{be}{qs}#{}",
                 protocol.as_str(),
-                outbound.tag
+                percent_encode(&outbound.tag)
             ))
         }
         _ => Err(uri_err(format!(
@@ -949,13 +1425,22 @@ pub fn parse_subscription(input: &str) -> Result<Vec<OutboundConfig>, ConfigErro
         if l.is_empty() || l.starts_with('#') {
             continue;
         }
-        outbounds.push(parse_share_uri(l)?);
+        if l.len() >= 7 && l[..7].eq_ignore_ascii_case("dnst://") {
+            outbounds.extend(parse_dnst_uri_chain(l)?);
+        } else {
+            outbounds.push(parse_share_uri(l)?);
+        }
     }
     Ok(outbounds)
 }
 
 fn parse_dnst_uri(rest: &str) -> Result<OutboundConfig, ConfigError> {
     let chain = parse_dnst_uri_chain(&format!("dnst://{rest}"))?;
+    if chain.len() > 1 {
+        return Err(uri_err(
+            "dnst:// URI defines a chained backend outbound; use parse_dnst_uri_chain or parse_subscription",
+        ));
+    }
     chain
         .into_iter()
         .next()
@@ -1109,7 +1594,15 @@ pub fn parse_dnst_uri_chain(uri: &str) -> Result<Vec<OutboundConfig>, ConfigErro
                         server_port: port,
                         user,
                         password: params.get("password").cloned().map(SecretString::new),
-                        private_key: params.get("pk").cloned().map(SecretString::new),
+                        private_key: params.get("pk").filter(|s| !s.is_empty()).map(|raw| {
+                            if raw.contains("BEGIN ") {
+                                SecretString::new(raw.clone())
+                            } else {
+                                SecretString::new(
+                                    decode_b64_flex(raw).unwrap_or_else(|| raw.clone()),
+                                )
+                            }
+                        }),
                         private_key_path: params.get("pk_path").cloned(),
                         private_key_passphrase: params
                             .get("passphrase")

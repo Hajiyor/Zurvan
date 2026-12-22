@@ -215,7 +215,64 @@ pub fn parse_macos_route_get_default(output: &str) -> Option<(String, Option<std
     iface.map(|name| (name, gateway))
 }
 
+pub fn parse_linux_proc_net_route(content: &str) -> Option<(String, Option<std::net::IpAddr>)> {
+    let mut best: Option<(u32, String, Option<std::net::IpAddr>)> = None;
+    for line in content.lines().skip(1) {
+        let mut fields = line.split_whitespace();
+        let iface = fields.next()?;
+        let dest = fields.next()?;
+        let gw_hex = fields.next()?;
+        let flags_hex = fields.next()?;
+        let _refcnt = fields.next()?;
+        let _use = fields.next()?;
+        let metric_str = fields.next()?;
+        let mask = fields.next()?;
+
+        if dest != "00000000" || mask != "00000000" {
+            continue;
+        }
+        let flags = u32::from_str_radix(flags_hex, 16).unwrap_or(0);
+        if (flags & 0x1) == 0 {
+            continue;
+        }
+        let metric = metric_str.parse::<u32>().unwrap_or(u32::MAX);
+        let gateway = u32::from_str_radix(gw_hex, 16).ok().and_then(|raw| {
+            let ip = std::net::Ipv4Addr::from(raw.to_ne_bytes());
+            (!ip.is_unspecified() && (flags & 0x2) != 0).then_some(std::net::IpAddr::V4(ip))
+        });
+
+        let replace = match &best {
+            None => true,
+            Some((best_metric, _, _)) => metric < *best_metric,
+        };
+        if replace {
+            best = Some((metric, iface.to_owned(), gateway));
+        }
+    }
+    best.map(|(_, iface, gw)| (iface, gw))
+}
+
 pub fn detect_default_egress_gateway() -> Result<(u32, String, Option<std::net::IpAddr>)> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+
+        let content = std::fs::read_to_string("/proc/net/route").map_err(ZurvanError::Io)?;
+        let (iface, gateway) = parse_linux_proc_net_route(&content).ok_or_else(|| {
+            ZurvanError::Other("no default egress route found in /proc/net/route".to_owned())
+        })?;
+        let c_name = CString::new(iface.as_str()).map_err(|_| {
+            ZurvanError::Other("default interface name contains interior NUL byte".to_owned())
+        })?;
+
+        #[allow(unsafe_code)]
+        let idx = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+        if idx == 0 {
+            return Err(ZurvanError::Io(io::Error::last_os_error()));
+        }
+        Ok((idx, iface, gateway))
+    }
+
     #[cfg(windows)]
     {
         let (idx, alias) = detect_default_egress_interface()?;
@@ -253,10 +310,11 @@ pub fn detect_default_egress_gateway() -> Result<(u32, String, Option<std::net::
         Ok((idx, iface, gateway))
     }
 
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         Err(ZurvanError::Other(
-            "detect_default_egress_gateway is only implemented on Windows and macOS".to_owned(),
+            "detect_default_egress_gateway is only implemented on Linux, Windows, and macOS"
+                .to_owned(),
         ))
     }
 }
@@ -334,16 +392,17 @@ pub fn detect_default_egress_interface() -> Result<(u32, String)> {
         Ok((best_if_index, alias))
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let (idx, iface, _gw) = detect_default_egress_gateway()?;
         Ok((idx, iface))
     }
 
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         Err(ZurvanError::Other(
-            "detect_default_egress_interface is only implemented on Windows and macOS".to_owned(),
+            "detect_default_egress_interface is only implemented on Linux, Windows, and macOS"
+                .to_owned(),
         ))
     }
 }
@@ -511,6 +570,24 @@ pub fn protect_fd_via_unix_socket(socket_path: &std::path::Path, fd: i32) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_linux_proc_net_route_default_entry() {
+        let sample = "\
+Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
+eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
+wlan0\t00000000\t0102A8C0\t0003\t0\t0\t50\t00000000\t0\t0\t0
+eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
+";
+        let (iface, gw) = parse_linux_proc_net_route(sample).unwrap();
+        assert_eq!(iface, "wlan0");
+        assert_eq!(
+            gw,
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::from(
+                0x0102_A8C0_u32.to_ne_bytes()
+            )))
+        );
+    }
 
     #[test]
     fn parses_macos_route_get_default_output() {

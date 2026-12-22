@@ -38,8 +38,8 @@ pub fn probe_io_uring_support() -> IoUringCapabilities {
             }
         }
         IoUringCapabilities {
-            available: true,
-            reason: "Linux kernel supports io_uring",
+            available: false,
+            reason: "unable to confirm io_uring availability via /proc/sys/kernel/io_uring_disabled",
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -60,10 +60,10 @@ pub struct AdaptiveIoBackend {
 
 impl AdaptiveIoBackend {
     pub fn new(prefer_io_uring: bool) -> Self {
-        let caps = probe_io_uring_support();
+        let _caps = probe_io_uring_support();
         Self {
             prefer_io_uring,
-            io_uring_active: prefer_io_uring && caps.available,
+            io_uring_active: false,
             tokio_fallback: TokioIoBackend::new(),
         }
     }
@@ -79,11 +79,7 @@ impl AdaptiveIoBackend {
 
 impl IoBackend for AdaptiveIoBackend {
     fn kind(&self) -> IoBackendKind {
-        if self.io_uring_active {
-            IoBackendKind::LinuxIoUring
-        } else {
-            IoBackendKind::TokioReadiness
-        }
+        IoBackendKind::TokioReadiness
     }
 
     fn bind_tcp(
