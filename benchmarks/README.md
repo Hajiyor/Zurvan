@@ -1,4 +1,4 @@
-# Zurvan Benchmarks & Verification (`v0.1.0`)
+# Zurvan Benchmarks & Verification (`v0.1.1`)
 
 Reproducible Criterion micro-benchmarks and hardware-independent runtime invariants.
 
@@ -22,6 +22,6 @@ cargo test -p zurvan-common --test zero_alloc_relay
 | Steady-state 4 MiB bidirectional relay | **0 heap allocations** | Enforced by custom counting allocator test |
 | 50,000 abruptly aborted/cancelled sessions | **0 leaked entries/buckets** | Exact `0` active gauges and per-user buckets |
 | 100 consecutive zero-downtime hot reloads | **0 dropped active sessions** | Wait-free `arc-swap` snapshot swap |
-| Release binary size (`cargo build --release`) | **12.72 MiB** | Stripped fat-LTO single binary (Linux `x86_64`) |
-| Idle RSS memory (Linux `x86_64`) | **~17 MiB** | No GC runtime heap |
-| Peak RSS under load (1 GiB + 100 conns) | **~26 MiB** | Bounded thread-local slab & pipe pools |
+| Release binary size (`cargo build --release`) | **12.28 MiB** | Stripped fat-LTO single binary (Linux `x86_64`) |
+| Idle RSS memory (Linux `x86_64`) | **10.94 MiB** | System allocator, no GC runtime heap |
+| Peak RSS under load (1 GiB + 100 conns) | **12.62 MiB** | Bounded thread-local slab & 256 KiB pipe pools |

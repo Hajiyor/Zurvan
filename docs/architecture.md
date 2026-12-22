@@ -58,17 +58,17 @@ Reloading via `SIGHUP`, `POST /api/v1/reload`, or `zurvan_reload()` parses and v
 
 ### Memory Safety & Allocators
 - Workspace enforces `unsafe_code = "deny"`, `unwrap_used = "deny"`, `expect_used = "deny"`, and `panic = "deny"` (unsafe blocks are strictly isolated to thin OS/FFI wrappers).
-- Default release allocator is `mimalloc` (`zurvan-cli` default feature); Linux builds also support `jemalloc` (`--no-default-features --features jemalloc,full`) and Android/embedded builds use the system allocator (`--no-default-features --features full` or `--features lite`).
+- Default release allocator is the system allocator (`default = ["full"]` in `zurvan-cli`); optional `mimalloc` (`--features mimalloc`) and Linux `jemalloc` (`--features jemalloc`) allocators are available.
 
 ---
 
 ## Verified Runtime Invariants & Footprint
 
-| Metric | Zurvan `0.1.0` (Rust) | Xray `26.12.1` (Go) | sing-box `1.14.7` (Go) |
+| Metric | Zurvan `0.1.1` (Rust) | Xray `26.12.1` (Go) | sing-box `1.14.7` (Go) |
 | :--- | ---: | ---: | ---: |
-| **Release binary size** | **13.03 MiB** | 34.44 MiB (2.6×) | 78.09 MiB (6.0×) |
-| **Idle memory (RSS)** | **~17 MiB** | ~32 MiB (1.9×) | ~59 MiB (3.4×) |
-| **Peak memory under load** | **~26 MiB** | ~40 MiB (1.5×) | ~64 MiB (2.5×) |
+| **Release binary size** | **12.28 MiB** | 34.44 MiB (2.8×) | 78.09 MiB (6.4×) |
+| **Idle memory (RSS)** | **10.94 MiB** | 41.35 MiB (3.8×) | 85.24 MiB (7.8×) |
+| **Peak memory under load** | **12.62 MiB** | 58.66 MiB (4.6×) | 91.99 MiB (7.3×) |
 
 - **0 heap allocations** across a 4 MiB steady-state bidirectional relay (`cargo test -p zurvan-common --test zero_alloc_relay`).
 - **0 leaked sessions** across 50,000 abruptly cancelled connections (`cargo test -p zurvan-common`).
