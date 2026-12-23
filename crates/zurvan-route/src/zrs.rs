@@ -35,6 +35,16 @@ pub struct RuleSetData {
     pub process_names: Vec<String>,
 }
 
+/// Legacy v0.1.0 `ZRS1` payload layout (before `domain_regexes`, `ports`, and `process_names`).
+#[derive(Debug, Clone, Default, Archive, Serialize, Deserialize)]
+struct LegacyRuleSetDataV1 {
+    v4_ranges: Vec<(u32, u32)>,
+    v6_ranges: Vec<(u128, u128)>,
+    exact_domains: Vec<String>,
+    suffix_domains: Vec<String>,
+    keywords: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompileSummary {
     pub v4_ranges: usize,
@@ -585,6 +595,36 @@ impl MmapRuleSet {
             )));
         }
 
+        if rkyv::access::<ArchivedRuleSetData, RancorError>(&mmap[HEADER_LEN..]).is_ok() {
+            return Ok(Self {
+                backing: RuleSetBacking::Mmap(mmap),
+            });
+        }
+
+        // Backward compatibility: decode legacy v0.1.0 ZRS1 payloads and promote in memory.
+        if let Ok(legacy) =
+            rkyv::from_bytes::<LegacyRuleSetDataV1, RancorError>(&mmap[HEADER_LEN..])
+        {
+            let upgraded = RuleSetData {
+                v4_ranges: legacy.v4_ranges,
+                v6_ranges: legacy.v6_ranges,
+                exact_domains: legacy.exact_domains,
+                suffix_domains: legacy.suffix_domains,
+                keywords: legacy.keywords,
+                domain_regexes: Vec::new(),
+                ports: Vec::new(),
+                process_names: Vec::new(),
+            };
+            let zrs_bytes = encode_zrs(&upgraded)?;
+            let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(zrs_bytes.len());
+            aligned.extend_from_slice(&zrs_bytes);
+            let _ = rkyv::access::<ArchivedRuleSetData, RancorError>(&aligned[HEADER_LEN..])
+                .map_err(|err| ZurvanError::Protocol(format!(".zrs bytecheck failed: {err}")))?;
+            return Ok(Self {
+                backing: RuleSetBacking::Owned(aligned),
+            });
+        }
+
         let _ = rkyv::access::<ArchivedRuleSetData, RancorError>(&mmap[HEADER_LEN..])
             .map_err(|err| ZurvanError::Protocol(format!(".zrs bytecheck failed: {err}")))?;
 
@@ -894,5 +934,39 @@ mod dat_srs_tests {
         assert!(data.exact_domains.contains(&"aparat.com".to_owned()));
         assert!(data.suffix_domains.contains(&"example.org".to_owned()));
         assert_eq!(data.v4_ranges.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod legacy_zrs_compat_tests {
+    use super::*;
+
+    #[test]
+    fn loads_legacy_v010_zrs_payload() {
+        let legacy = LegacyRuleSetDataV1 {
+            v4_ranges: vec![(u32::from(Ipv4Addr::new(10, 0, 0, 0)), u32::from(Ipv4Addr::new(10, 0, 0, 255)))],
+            v6_ranges: Vec::new(),
+            exact_domains: vec!["ads.example.com".to_owned()],
+            suffix_domains: vec!["tracker.test".to_owned()],
+            keywords: vec!["doubleclick".to_owned()],
+        };
+        let payload = rkyv::to_bytes::<RancorError>(&legacy).expect("serialize legacy");
+        let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
+        out.extend_from_slice(&ZRS_MAGIC);
+        out.extend_from_slice(&ZRS_VERSION.to_le_bytes());
+        out.extend_from_slice(&[0_u8; 8]);
+        out.extend_from_slice(&payload);
+
+        let path = std::env::temp_dir().join(format!("zurvan-legacy-{}.zrs", std::process::id()));
+        std::fs::write(&path, &out).expect("write legacy zrs");
+        let rs = MmapRuleSet::open(&path).expect("open legacy zrs");
+        let _ = std::fs::remove_file(&path);
+
+        assert!(rs.matches_domain("ads.example.com"));
+        assert!(rs.matches_domain("sub.tracker.test"));
+        assert!(rs.matches_domain("foo-doubleclick-bar.net"));
+        assert!(!rs.matches_domain("example.com"));
+        assert!(rs.matches_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 42))));
+        assert!(!rs.matches_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
     }
 }
