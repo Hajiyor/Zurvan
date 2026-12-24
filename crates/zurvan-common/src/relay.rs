@@ -287,6 +287,7 @@ struct HalfRelay {
     saturated_streak: u8,
     last_activity: Instant,
     progressed_since_poll: bool,
+    needs_flush: bool,
 }
 
 impl HalfRelay {
@@ -302,6 +303,7 @@ impl HalfRelay {
             saturated_streak: 0,
             last_activity: now,
             progressed_since_poll: false,
+            needs_flush: false,
         }
     }
 
@@ -404,6 +406,7 @@ impl HalfRelay {
                                 self.pos += written;
                                 self.total_bytes = self.total_bytes.saturating_add(written as u64);
                                 self.progressed_since_poll = true;
+                                self.needs_flush = true;
                                 if is_up {
                                     counters.record_up(written as u64);
                                 } else {
@@ -443,9 +446,12 @@ impl HalfRelay {
                         }
                         Poll::Ready(Err(err)) => return Poll::Ready(Err(ZurvanError::Io(err))),
                         Poll::Pending => {
-                            if self.progressed_since_poll {
+                            if self.needs_flush {
                                 match Pin::new(&mut *writer).poll_flush(cx) {
-                                    Poll::Ready(Ok(())) | Poll::Pending => {}
+                                    Poll::Ready(Ok(())) => {
+                                        self.needs_flush = false;
+                                    }
+                                    Poll::Pending => {}
                                     Poll::Ready(Err(err)) => {
                                         return Poll::Ready(Err(ZurvanError::Io(err)));
                                     }

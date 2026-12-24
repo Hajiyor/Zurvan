@@ -147,6 +147,7 @@ pub async fn write_vless_request<W: AsyncWrite + Unpin>(
 ) -> Result<()> {
     let buf = encode_vless_request(req)?;
     writer.write_all(&buf).await?;
+    writer.flush().await?;
     Ok(())
 }
 

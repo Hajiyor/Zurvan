@@ -401,11 +401,11 @@ struct RealityEd25519SigningKey(Arc<dyn rustls::sign::SigningKey>);
 impl rustls::sign::SigningKey for RealityEd25519SigningKey {
     fn choose_scheme(
         &self,
-        offered: &[rustls::SignatureScheme],
+        _offered: &[rustls::SignatureScheme],
     ) -> Option<Box<dyn rustls::sign::Signer>> {
-        if !offered.is_empty() && !offered.contains(&rustls::SignatureScheme::ED25519) {
-            return None;
-        }
+        // REALITY clients mimicking Chrome/Safari/Edge uTLS fingerprints do not
+        // advertise ED25519 in ClientHello signature_algorithms, yet REALITY always
+        // authenticates the server via an Ed25519 HMAC-signed temporary certificate.
         self.0.choose_scheme(&[rustls::SignatureScheme::ED25519])
     }
 

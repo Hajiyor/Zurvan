@@ -190,6 +190,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         Pin::new(&mut this.inner)
             .start_send(msg)
             .map_err(|err| io::Error::other(err.to_string()))?;
+        if let Poll::Ready(Err(err)) = Pin::new(&mut this.inner).poll_flush(cx) {
+            return Poll::Ready(Err(io::Error::other(err.to_string())));
+        }
         Poll::Ready(Ok(buf.len()))
     }
 
