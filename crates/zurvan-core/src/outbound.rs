@@ -150,8 +150,10 @@ impl OutboundManager {
     pub fn register_shared(&self, outbound: Arc<dyn Outbound>, detour: Option<String>) {
         let tag = outbound.tag().to_owned();
         self.outbounds.insert(tag.clone(), outbound);
-        self.breakers
-            .insert(tag.clone(), Arc::new(CircuitBreaker::new(self.breaker_cfg)));
+        if tag != "direct" && tag != "block" {
+            self.breakers
+                .insert(tag.clone(), Arc::new(CircuitBreaker::new(self.breaker_cfg)));
+        }
         if let Some(next_hop) = detour {
             self.detours.insert(tag, next_hop);
         }
@@ -226,7 +228,9 @@ impl OutboundManager {
                 Ok(stream)
             }
             Err(err) => {
-                if let Some(b) = &breaker {
+                if let Some(b) = &breaker
+                    && should_trip_circuit_breaker(&err)
+                {
                     b.record_failure(Instant::now());
                 }
                 Err(err)
@@ -252,12 +256,35 @@ impl OutboundManager {
                 Ok(stream)
             }
             Err(err) => {
-                if let Some(b) = &breaker {
+                if let Some(b) = &breaker
+                    && should_trip_circuit_breaker(&err)
+                {
                     b.record_failure(Instant::now());
                 }
                 Err(err)
             }
         }
+    }
+}
+
+/// Returns `true` only when an outbound dial error indicates the upstream proxy
+/// itself is unhealthy — never for unsupported UDP, client cancellations, or
+/// destination-side SOCKS5 CONNECT replies (host/network unreachable, refused, etc.).
+pub fn should_trip_circuit_breaker(err: &ZurvanError) -> bool {
+    match err {
+        ZurvanError::Cancelled | ZurvanError::Closed(_) => false,
+        ZurvanError::Protocol(msg) => {
+            if msg.contains("UDP ASSOCIATE rejected") {
+                return false;
+            }
+            for code in ["0x02", "0x03", "0x04", "0x05", "0x06", "0x07", "0x08"] {
+                if msg.contains("SOCKS5 CONNECT failed with reply code ") && msg.contains(code) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => true,
     }
 }
 
@@ -1187,5 +1214,29 @@ impl Outbound for FinalmaskOutbound {
         meta: &'a SessionMeta,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<Box<dyn PacketConn>>> + Send + 'a>> {
         self.inner.dial_udp(meta)
+    }
+}
+
+#[cfg(test)]
+mod circuit_breaker_filter_tests {
+    use super::*;
+
+    #[test]
+    fn udp_associate_and_destination_socks_errors_do_not_trip_breaker() {
+        assert!(!should_trip_circuit_breaker(&ZurvanError::Protocol(
+            "SOCKS5 UDP ASSOCIATE rejected (REP=0x07)".into()
+        )));
+        assert!(!should_trip_circuit_breaker(&ZurvanError::Protocol(
+            "SOCKS5 CONNECT failed with reply code 0x04".into()
+        )));
+        assert!(!should_trip_circuit_breaker(&ZurvanError::Protocol(
+            "SOCKS5 CONNECT failed with reply code 0x05".into()
+        )));
+        assert!(should_trip_circuit_breaker(&ZurvanError::Protocol(
+            "SOCKS5 CONNECT failed with reply code 0x01".into()
+        )));
+        assert!(should_trip_circuit_breaker(&ZurvanError::Other(
+            "upstream proxy connection refused".into()
+        )));
     }
 }

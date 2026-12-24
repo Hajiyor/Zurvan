@@ -507,9 +507,8 @@ impl SessionHandler for LiveSessionHandler {
                     pkt
                 }
                 Err(err) => {
-                    if let Some(b) = &breaker {
-                        b.record_failure(Instant::now());
-                    }
+                    // Never trip the shared TCP circuit breaker on UDP dial failures
+                    // (e.g. TCP-only SOCKS5 outbounds rejecting UDP ASSOCIATE with REP=0x07).
                     warn!(
                         "from {} failed udp:{} [{} -> {}]: {}",
                         meta.source, meta.destination, meta.inbound_tag, decision.outbound, err
