@@ -334,6 +334,8 @@ pub enum InboundSettings {
         tls: Option<TlsServerConfig>,
         #[serde(default)]
         users: Vec<DnsTunnelUser>,
+        #[serde(default)]
+        target_addr: Option<String>,
     },
     Tun {
         #[serde(default)]

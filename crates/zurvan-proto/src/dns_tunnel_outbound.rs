@@ -323,6 +323,7 @@ pub struct DnsTunnelInboundConfig {
     pub cert_pem: Option<String>,
     pub key_pem: Option<String>,
     pub users: Vec<(String, String)>,
+    pub target_addr: Option<SocketAddr>,
 }
 
 pub struct DnsTunnelInbound {
@@ -360,10 +361,14 @@ impl DnsTunnelInbound {
     }
 
     fn make_meta(&self) -> SessionMeta {
+        let dest = self.cfg.target_addr.map_or_else(
+            || Address::from_domain(self.cfg.domain.clone(), 443),
+            Address::from_socket_addr,
+        );
         let mut meta = SessionMeta::new(
             Network::Tcp,
             self.cfg.bind_addr,
-            Address::from_domain(self.cfg.domain.clone(), 443),
+            dest,
             self.cfg.tag.clone(),
         );
         meta.sniffed_protocol = Some("dns-tunnel".to_owned());
@@ -529,90 +534,210 @@ impl Inbound for DnsTunnelInbound {
                     srv.serve_udp(self.cfg.bind_addr).await
                 }
                 DnsTunnelKind::Iodine => {
+                    use std::collections::{HashMap, VecDeque};
                     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+                    struct IodineSess {
+                        write_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+                        down_buf: Arc<tokio::sync::Mutex<VecDeque<u8>>>,
+                        down_notify: Arc<tokio::sync::Notify>,
+                        authenticated: bool,
+                        stream_started: bool,
+                        last_activity: std::time::Instant,
+                        sess_cancel: CancellationToken,
+                    }
+
                     let sock = tokio::net::UdpSocket::bind(self.cfg.bind_addr)
                         .await
                         .map_err(ZurvanError::Io)?;
                     let mut reassembler =
                         zurvan_transport::dns_tunnel::IodineReassembler::default();
+                    let mut sessions: HashMap<u8, IodineSess> = HashMap::new();
                     let mut buf = [0_u8; 4096];
                     loop {
                         tokio::select! {
                             () = cancel.cancelled() => return Ok(()),
                             res = sock.recv_from(&mut buf) => {
                                 let (n, peer) = res.map_err(ZurvanError::Io)?;
-                                if let Ok(parsed) = zurvan_transport::dns_tunnel::parse_dns_query(&buf[..n])
-                                    && let Ok(frag) = zurvan_transport::dns_tunnel::IodineFragment::decode_qname(
-                                        &parsed.qname,
+                                let Ok(parsed) = zurvan_transport::dns_tunnel::parse_dns_query(&buf[..n]) else {
+                                    continue;
+                                };
+                                let Ok(frag) = zurvan_transport::dns_tunnel::IodineFragment::decode_qname(
+                                    &parsed.qname,
+                                    &self.cfg.domain,
+                                    zurvan_transport::dns_tunnel::IodineEncoding::Base32,
+                                ) else {
+                                    continue;
+                                };
+                                let uid_byte = frag.user_id;
+                                let is_login = frag.seq_id == 0 && frag.frag_id == 0 && frag.is_last && frag.payload.len() == 20;
+
+                                // Evict idle sessions (>60s)
+                                sessions.retain(|_, s| {
+                                    let keep = s.last_activity.elapsed() < Duration::from_secs(60);
+                                    if !keep {
+                                        s.sess_cancel.cancel();
+                                    }
+                                    keep
+                                });
+
+                                if is_login {
+                                    if let Some(old) = sessions.remove(&uid_byte) {
+                                        old.sess_cancel.cancel();
+                                    }
+                                    let (write_tx, _dummy_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+                                    sessions.insert(uid_byte, IodineSess {
+                                        write_tx,
+                                        down_buf: Arc::new(tokio::sync::Mutex::new(VecDeque::with_capacity(4096))),
+                                        down_notify: Arc::new(tokio::sync::Notify::new()),
+                                        authenticated: self.users.is_empty(),
+                                        stream_started: false,
+                                        last_activity: std::time::Instant::now(),
+                                        sess_cancel: cancel.child_token(),
+                                    });
+                                    if let Ok(ack) = zurvan_transport::dns_tunnel::build_dns_response(
+                                        &parsed,
+                                        self.cfg.record_type,
                                         &self.cfg.domain,
-                                        zurvan_transport::dns_tunnel::IodineEncoding::Base32,
-                                    )
-                                {
-                                    let Some(assembled) = reassembler.push(frag) else {
-                                        if let Ok(ack) = zurvan_transport::dns_tunnel::build_dns_response(
-                                            &parsed,
-                                            self.cfg.record_type,
-                                            &self.cfg.domain,
-                                            &[],
-                                        ) {
-                                            let _ = sock.send_to(&ack, peer).await;
-                                        }
-                                        continue;
-                                    };
-                                    let (user_id, payload) = if self.users.is_empty() {
-                                        (None, assembled)
-                                    } else if assembled.len() >= 6
-                                        && assembled[..4] == DNS_TUNNEL_AUTH_MAGIC
-                                    {
-                                        let tlen = usize::from(u16::from_be_bytes([
-                                            assembled[4],
-                                            assembled[5],
-                                        ]));
-                                        if assembled.len() >= 6 + tlen
-                                            && let Ok(tok) = std::str::from_utf8(&assembled[6..6 + tlen])
+                                        &[],
+                                    ) {
+                                        let _ = sock.send_to(&ack, peer).await;
+                                    }
+                                    continue;
+                                }
+
+                                let Some(assembled) = reassembler.push(frag) else {
+                                    if let Ok(ack) = zurvan_transport::dns_tunnel::build_dns_response(
+                                        &parsed,
+                                        self.cfg.record_type,
+                                        &self.cfg.domain,
+                                        &[],
+                                    ) {
+                                        let _ = sock.send_to(&ack, peer).await;
+                                    }
+                                    continue;
+                                };
+
+                                let sess = sessions.entry(uid_byte).or_insert_with(|| {
+                                    let (write_tx, _dummy_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+                                    IodineSess {
+                                        write_tx,
+                                        down_buf: Arc::new(tokio::sync::Mutex::new(VecDeque::with_capacity(4096))),
+                                        down_notify: Arc::new(tokio::sync::Notify::new()),
+                                        authenticated: self.users.is_empty(),
+                                        stream_started: false,
+                                        last_activity: std::time::Instant::now(),
+                                        sess_cancel: cancel.child_token(),
+                                    }
+                                });
+                                sess.last_activity = std::time::Instant::now();
+
+                                let mut data_to_write = assembled;
+                                let mut authed_user_id: Option<String> = None;
+
+                                if !data_to_write.is_empty() && !sess.authenticated {
+                                    if data_to_write.len() >= 6 && data_to_write[..4] == DNS_TUNNEL_AUTH_MAGIC {
+                                        let tlen = usize::from(u16::from_be_bytes([data_to_write[4], data_to_write[5]]));
+                                        if data_to_write.len() >= 6 + tlen
+                                            && let Ok(tok) = std::str::from_utf8(&data_to_write[6..6 + tlen])
                                             && let Some(uid) = self.users.get(tok).map(|e| e.value().clone())
                                         {
-                                            (Some(uid), assembled[6 + tlen..].to_vec())
+                                            sess.authenticated = true;
+                                            authed_user_id = Some(uid);
+                                            data_to_write = data_to_write[6 + tlen..].to_vec();
                                         } else {
                                             continue;
                                         }
                                     } else {
                                         continue;
-                                    };
-                                    let (mut bridge_io, handler_io) = tokio::io::duplex(64 * 1024);
+                                    }
+                                }
+
+                                if sess.authenticated && !sess.stream_started && !data_to_write.is_empty() {
+                                    let (bridge_io, handler_io) = tokio::io::duplex(64 * 1024);
+                                    let (mut bridge_r, mut bridge_w) = tokio::io::split(bridge_io);
+                                    let (write_tx, mut write_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(128);
+                                    sess.write_tx = write_tx;
+                                    sess.stream_started = true;
+
                                     let mut meta = self.make_meta();
                                     meta.source = peer;
-                                    if let Some(uid) = user_id {
+                                    if let Some(uid) = authed_user_id {
                                         meta.user_id = Some(uid.into());
                                     }
                                     let h = Arc::clone(&self.handler);
-                                    let sc = cancel.child_token();
-                                    let h_task = tokio::spawn(async move {
+                                    let sc = sess.sess_cancel.clone();
+                                    tokio::spawn(async move {
                                         if let Err(err) = h.handle_tcp(meta, Box::new(handler_io), sc).await {
                                             tracing::debug!(error = %err, "Iodine DNS tunnel session ended");
                                         }
                                     });
-                                    let reply_payload = if bridge_io.write_all(&payload).await.is_ok() {
-                                        let _ = bridge_io.shutdown().await;
-                                        let mut resp_data = Vec::new();
-                                        let _ = tokio::time::timeout(
-                                            Duration::from_secs(2),
-                                            bridge_io.read_to_end(&mut resp_data),
-                                        )
-                                        .await;
-                                        resp_data
-                                    } else {
-                                        Vec::new()
-                                    };
-                                    drop(h_task);
-                                    if let Ok(resp) = zurvan_transport::dns_tunnel::build_dns_response(
-                                        &parsed,
-                                        self.cfg.record_type,
-                                        &self.cfg.domain,
-                                        &reply_payload,
-                                    ) {
-                                        let _ = sock.send_to(&resp, peer).await;
-                                    }
+                                    let sc_w = sess.sess_cancel.clone();
+                                    tokio::spawn(async move {
+                                        loop {
+                                            tokio::select! {
+                                                () = sc_w.cancelled() => break,
+                                                chunk = write_rx.recv() => {
+                                                    let Some(bytes) = chunk else { break; };
+                                                    if bridge_w.write_all(&bytes).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                    let down_buf_ref = Arc::clone(&sess.down_buf);
+                                    let down_notify_ref = Arc::clone(&sess.down_notify);
+                                    let sc_r = sess.sess_cancel.clone();
+                                    tokio::spawn(async move {
+                                        let mut rbuf = [0_u8; 4096];
+                                        loop {
+                                            tokio::select! {
+                                                () = sc_r.cancelled() => break,
+                                                nres = bridge_r.read(&mut rbuf) => {
+                                                    match nres {
+                                                        Ok(0) | Err(_) => break,
+                                                        Ok(nr) => {
+                                                            let mut dq = down_buf_ref.lock().await;
+                                                            if dq.len() + nr <= 65536 {
+                                                                dq.extend(&rbuf[..nr]);
+                                                            }
+                                                            drop(dq);
+                                                            down_notify_ref.notify_waiters();
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+
+                                let had_data = !data_to_write.is_empty();
+                                if had_data && sess.stream_started {
+                                    let _ = sess.write_tx.try_send(data_to_write);
+                                }
+
+                                // Wait briefly for Shadowsocks/upstream reply bytes to piggyback
+                                if sess.stream_started && sess.down_buf.lock().await.is_empty() {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(if had_data { 30 } else { 10 }),
+                                        sess.down_notify.notified(),
+                                    )
+                                    .await;
+                                }
+
+                                let reply_payload: Vec<u8> = {
+                                    let mut dq = sess.down_buf.lock().await;
+                                    let take_n = dq.len().min(900);
+                                    dq.drain(..take_n).collect()
+                                };
+                                if let Ok(resp) = zurvan_transport::dns_tunnel::build_dns_response(
+                                    &parsed,
+                                    self.cfg.record_type,
+                                    &self.cfg.domain,
+                                    &reply_payload,
+                                ) {
+                                    let _ = sock.send_to(&resp, peer).await;
                                 }
                             }
                         }

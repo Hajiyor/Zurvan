@@ -24,7 +24,7 @@ impl VayDnsConfig {
             key,
             record_type: DnsRecordType::Txt,
             client_id_size: 2,
-            max_qname_len: 101,
+            max_qname_len: 240,
             dnstt_compat: false,
             edns_payload_size: 1232,
             poll_interval: Duration::from_millis(20),

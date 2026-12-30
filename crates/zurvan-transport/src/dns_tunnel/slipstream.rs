@@ -58,6 +58,7 @@ fn peer_addr_to_cid(addr: SocketAddr) -> Option<u16> {
 
 struct SlipstreamPeerState {
     queue: Mutex<VecDeque<Bytes>>,
+    down_notify: tokio::sync::Notify,
     msg_seq: AtomicU8,
     last_activity_secs: AtomicU64,
 }
@@ -66,6 +67,7 @@ impl SlipstreamPeerState {
     fn new(now_secs: u64) -> Self {
         Self {
             queue: Mutex::new(VecDeque::with_capacity(64)),
+            down_notify: tokio::sync::Notify::new(),
             msg_seq: AtomicU8::new(1),
             last_activity_secs: AtomicU64::new(now_secs),
         }
@@ -588,6 +590,8 @@ impl SlipstreamServer {
                                 guard.push_back(Bytes::from(frag));
                             }
                         }
+                        drop(guard);
+                        state.down_notify.notify_waiters();
                     }
                 }
             }
@@ -681,10 +685,20 @@ impl SlipstreamServer {
             st
         };
 
+        let mut pushed_full = false;
         if let Some(full) = self.reassembler.lock().await.push(cid, &decoded[2..]) {
+            pushed_full = true;
             if let Err(err) = self.in_tx.try_send((peer_addr, Bytes::from(full))) {
                 tracing::warn!(cid, error = %err, "slipstream server in_tx drop");
             }
+        }
+
+        if pushed_full && state.queue.lock().await.is_empty() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(25),
+                state.down_notify.notified(),
+            )
+            .await;
         }
 
         let cap = self.cfg.max_response_bytes.min(1100);
