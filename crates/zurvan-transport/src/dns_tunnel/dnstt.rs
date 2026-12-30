@@ -405,8 +405,8 @@ impl DnsttClient {
         let mut kcp_cfg = cfg.kcp;
         kcp_cfg.mtu = kcp_mtu;
 
-        let (kcp_tx, mut kcp_out_rx) = mpsc::channel::<Bytes>(256);
-        let (kcp_in_tx, kcp_rx) = mpsc::channel::<Bytes>(256);
+        let (kcp_tx, mut kcp_out_rx) = mpsc::channel::<Bytes>(2048);
+        let (kcp_in_tx, kcp_rx) = mpsc::channel::<Bytes>(2048);
 
         let kcp_stream = KcpStream::spawn(kcp_cfg, kcp_tx, kcp_rx, &cancel);
 
@@ -677,8 +677,8 @@ impl DnsttServer {
             ));
         }
         let sess_cancel = self.cancel.child_token();
-        let (kcp_in_tx, kcp_in_rx) = mpsc::channel::<Bytes>(256);
-        let (kcp_out_tx, mut kcp_out_rx) = mpsc::channel::<Bytes>(256);
+        let (kcp_in_tx, kcp_in_rx) = mpsc::channel::<Bytes>(2048);
+        let (kcp_out_tx, mut kcp_out_rx) = mpsc::channel::<Bytes>(2048);
         let down_queue = Arc::new(Mutex::new(VecDeque::<Bytes>::with_capacity(128)));
         let down_notify = Arc::new(tokio::sync::Notify::new());
 
@@ -693,7 +693,7 @@ impl DnsttServer {
                     maybe_pkt = kcp_out_rx.recv() => {
                         let Some(pkt) = maybe_pkt else { break; };
                         let mut q = dq_writer.lock().await;
-                        if q.len() < 256 {
+                        if q.len() < 2048 {
                             q.push_back(pkt);
                             drop(q);
                             dq_notify.notify_waiters();

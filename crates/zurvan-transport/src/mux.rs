@@ -31,7 +31,7 @@ pub struct MuxConfig {
 impl Default for MuxConfig {
     fn default() -> Self {
         Self {
-            stream_channel_depth: 64,
+            stream_channel_depth: 1024,
             max_padding: 0,
         }
     }
@@ -55,8 +55,8 @@ impl MuxSession {
         parent_cancel: &CancellationToken,
     ) -> Arc<Self> {
         let cancel = parent_cancel.child_token();
-        let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(256);
-        let (accept_tx, accept_rx) = mpsc::channel::<MuxStream>(64);
+        let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(1024);
+        let (accept_tx, accept_rx) = mpsc::channel::<MuxStream>(256);
         let streams: Arc<DashMap<u32, mpsc::Sender<Bytes>>> = Arc::new(DashMap::new());
 
         let (mut reader, mut writer) = tokio::io::split(transport);
@@ -141,11 +141,19 @@ impl MuxSession {
                         if let Some(tx) = r_streams.get(&id).map(|e| e.value().clone()) {
                             match tx.try_send(Bytes::from(payload)) {
                                 Ok(()) => {}
-                                Err(mpsc::error::TrySendError::Full(_)) => {
-                                    tracing::warn!(stream_id = id, "mux slow stream overflow; resetting stream");
-                                    r_streams.remove(&id);
-                                    let fin = encode_mux_frame(CMD_FIN, id, &[], 0);
-                                    let _ = r_out_tx.try_send(fin);
+                                Err(mpsc::error::TrySendError::Full(data)) => {
+                                    if tokio::time::timeout(
+                                        std::time::Duration::from_secs(3),
+                                        tx.send(data),
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        tracing::warn!(stream_id = id, "mux slow stream overflow; resetting stream");
+                                        r_streams.remove(&id);
+                                        let fin = encode_mux_frame(CMD_FIN, id, &[], 0);
+                                        let _ = r_out_tx.try_send(fin);
+                                    }
                                 }
                                 Err(mpsc::error::TrySendError::Closed(_)) => {
                                     r_streams.remove(&id);
