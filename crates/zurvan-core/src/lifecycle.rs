@@ -1686,6 +1686,7 @@ fn spawn_live_inbound(
             alpn,
             tls,
             users,
+            target_addr,
         } => {
             let kind = match protocol {
                 DnsTunnelProtocol::Dnstt => zurvan_proto::DnsTunnelKind::Dnstt,
@@ -1727,7 +1728,7 @@ fn spawn_live_inbound(
                     record_type: rr,
                     clientid_size: clientid_size.unwrap_or(2),
                     max_qname_len: max_qname_len.unwrap_or(match protocol {
-                        DnsTunnelProtocol::Vaydns => 101,
+                        DnsTunnelProtocol::Vaydns => 240,
                         _ => 253,
                     }),
                     dnstt_compat: *dnstt_compat,
@@ -1737,6 +1738,7 @@ fn spawn_live_inbound(
                     cert_pem,
                     key_pem,
                     users: dns_users,
+                    target_addr: target_addr.as_deref().and_then(|s| s.parse().ok()),
                 },
                 handler,
             );
@@ -2699,7 +2701,7 @@ fn build_outbounds_full_with_statuses(
                         record_type: rr,
                         clientid_size: clientid_size.unwrap_or(2),
                         max_qname_len: max_qname_len.unwrap_or(match protocol {
-                            DnsTunnelProtocol::Vaydns => 101,
+                            DnsTunnelProtocol::Vaydns => 240,
                             _ => 253,
                         }),
                         dnstt_compat: *dnstt_compat,

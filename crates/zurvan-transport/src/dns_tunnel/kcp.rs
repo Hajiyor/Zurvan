@@ -40,12 +40,12 @@ impl Default for KcpConfig {
         Self {
             conv: 1,
             mtu: 200,
-            snd_wnd: 64,
-            rcv_wnd: 64,
+            snd_wnd: 128,
+            rcv_wnd: 128,
             interval: Duration::from_millis(20),
-            rto_min: Duration::from_millis(60),
+            rto_min: Duration::from_millis(150),
             fast_resend: 2,
-            max_queue_packets: 256,
+            max_queue_packets: 2048,
         }
     }
 }
@@ -135,7 +135,7 @@ impl KcpCore {
             snd_una: 0,
             snd_nxt: 0,
             rcv_nxt: 0,
-            rto: cfg.rto_min.max(Duration::from_millis(60)),
+            rto: cfg.rto_min.max(Duration::from_millis(250)),
             snd_queue: VecDeque::new(),
             snd_buf: BTreeMap::new(),
             rcv_buf: BTreeMap::new(),
@@ -152,18 +152,11 @@ impl KcpCore {
     }
 
     fn can_enqueue(&self) -> bool {
-        self.snd_queue.len() < self.cfg.max_queue_packets
+        self.snd_queue.len().saturating_add(256) < self.cfg.max_queue_packets
     }
 
     fn enqueue_send(&mut self, data: &[u8]) -> Result<(), io::Error> {
         let mss = self.mss();
-        let needed = data.len().div_ceil(mss);
-        if self.snd_queue.len().saturating_add(needed) > self.cfg.max_queue_packets {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "kcp send queue full",
-            ));
-        }
         for chunk in data.chunks(mss) {
             self.snd_queue.push_back(Bytes::copy_from_slice(chunk));
         }

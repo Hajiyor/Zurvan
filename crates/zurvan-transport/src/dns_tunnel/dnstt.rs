@@ -423,6 +423,8 @@ impl DnsttClient {
         tokio::spawn(async move {
             let mut poll_ticker = tokio::time::interval(poll_interval);
             poll_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let inflight = Arc::new(tokio::sync::Semaphore::new(8));
+            let fast_poll = Arc::new(tokio::sync::Notify::new());
             loop {
                 let maybe_pkt = tokio::select! {
                     biased;
@@ -431,7 +433,18 @@ impl DnsttClient {
                         Some(p) => Some(p),
                         None => break,
                     },
-                    _ = poll_ticker.tick() => None,
+                    () = fast_poll.notified() => {
+                        if inflight.available_permits() <= 2 {
+                            continue;
+                        }
+                        None
+                    }
+                    _ = poll_ticker.tick() => {
+                        if inflight.available_permits() <= 2 {
+                            continue;
+                        }
+                        None
+                    }
                 };
                 let Ok(frame) = encode_upstream_frame(mode, &client_id, maybe_pkt.as_deref())
                 else {
@@ -445,17 +458,32 @@ impl DnsttClient {
                 let Ok(query) = build_dns_query(tx_id, &qname, rr_type, edns) else {
                     continue;
                 };
-                if let Ok(resp) = resolvers.exchange(&query).await
-                    && let Ok((_rid, payload)) =
-                        extract_dns_response_payload(&resp, rr_type, &domain)
-                {
-                    for pkt in decode_downstream_packets(&payload) {
-                        if kcp_in_tx.send(pkt).await.is_err() {
-                            io_cancel.cancel();
-                            break;
+                let Ok(permit) = Arc::clone(&inflight).acquire_owned().await else {
+                    break;
+                };
+                let resolvers_ref = Arc::clone(&resolvers);
+                let domain_ref = domain.clone();
+                let kcp_in_ref = kcp_in_tx.clone();
+                let fast_poll_ref = Arc::clone(&fast_poll);
+                let cancel_ref = io_cancel.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Ok(resp) = resolvers_ref.exchange(&query).await
+                        && let Ok((_rid, payload)) =
+                            extract_dns_response_payload(&resp, rr_type, &domain_ref)
+                    {
+                        let pkts = decode_downstream_packets(&payload);
+                        if !pkts.is_empty() {
+                            fast_poll_ref.notify_one();
+                        }
+                        for pkt in pkts {
+                            if kcp_in_ref.send(pkt).await.is_err() {
+                                cancel_ref.cancel();
+                                break;
+                            }
                         }
                     }
-                }
+                });
             }
         });
 
@@ -506,6 +534,7 @@ impl DnsttServerConfig {
 struct ServerClientSession {
     kcp_in_tx: mpsc::Sender<Bytes>,
     down_queue: Arc<Mutex<VecDeque<Bytes>>>,
+    down_notify: Arc<tokio::sync::Notify>,
     cancel: CancellationToken,
     last_activity: Mutex<Instant>,
 }
@@ -577,6 +606,7 @@ impl DnsttServer {
             self.get_or_create_session(cid)?
         };
         *session.last_activity.lock().await = Instant::now();
+        let had_upstream = !packets.is_empty();
         for pkt in packets {
             if let Err(err) = session.kcp_in_tx.try_send(pkt) {
                 tracing::warn!(error = %err, "dnstt kcp_in channel full or closed");
@@ -594,6 +624,15 @@ impl DnsttServer {
                 max_upstream_payload_bytes(&self.cfg.domain, 250).saturating_sub(4)
             }
         };
+
+        // Briefly wait for KCP ACK / Noise / backend response so it piggybacks on this DNS reply.
+        if had_upstream && session.down_queue.lock().await.is_empty() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(25),
+                session.down_notify.notified(),
+            )
+            .await;
+        }
 
         let mut to_send = Vec::new();
         let mut used = 0_usize;
@@ -641,8 +680,10 @@ impl DnsttServer {
         let (kcp_in_tx, kcp_in_rx) = mpsc::channel::<Bytes>(256);
         let (kcp_out_tx, mut kcp_out_rx) = mpsc::channel::<Bytes>(256);
         let down_queue = Arc::new(Mutex::new(VecDeque::<Bytes>::with_capacity(128)));
+        let down_notify = Arc::new(tokio::sync::Notify::new());
 
         let dq_writer = Arc::clone(&down_queue);
+        let dq_notify = Arc::clone(&down_notify);
         let dq_cancel = sess_cancel.clone();
         tokio::spawn(async move {
             loop {
@@ -654,6 +695,8 @@ impl DnsttServer {
                         let mut q = dq_writer.lock().await;
                         if q.len() < 256 {
                             q.push_back(pkt);
+                            drop(q);
+                            dq_notify.notify_waiters();
                         } else {
                             tracing::warn!("dnstt downstream queue full; dropping packet");
                         }
@@ -712,6 +755,7 @@ impl DnsttServer {
         let session = Arc::new(ServerClientSession {
             kcp_in_tx,
             down_queue,
+            down_notify,
             cancel: sess_cancel,
             last_activity: Mutex::new(Instant::now()),
         });
