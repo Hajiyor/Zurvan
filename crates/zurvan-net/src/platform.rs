@@ -31,7 +31,7 @@ pub(crate) fn set_tcp_fastopen_server(socket: &Socket, qlen: u32) -> io::Result<
     }
     #[cfg(target_os = "macos")]
     {
-        let val: libc::c_int = if qlen > 0 { 1 } else { 0 };
+        let val: libc::c_int = i32::from(qlen > 0);
         setsockopt_i32(socket, libc::IPPROTO_TCP, libc::TCP_FASTOPEN, val)
     }
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]

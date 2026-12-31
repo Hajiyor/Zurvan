@@ -90,7 +90,9 @@ async fn finalmask_header_custom_and_sudoku_roundtrip() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn happy_eyeballs_dials_unix_domain_socket() {
+async fn happy_eyeballs_rejects_implicit_uds_and_connect_uds_works() {
+    use zurvan_common::{Dialer, Host};
+
     let dir = tempfile::tempdir().unwrap();
     let sock_path = dir.path().join("zurvan-uds.sock");
     let uds_addr = zurvan_net::UdsAddress::parse(sock_path.to_str().unwrap()).unwrap();
@@ -103,13 +105,16 @@ async fn happy_eyeballs_dials_unix_domain_socket() {
         s.write_all(b"pong").await.unwrap();
     });
     let dialer = zurvan_net::HappyEyeballsDialer::new(zurvan_net::HappyEyeballsConfig::default());
-    let mut stream = dialer
-        .dial_tcp(&Address {
-            host: Host::Domain(sock_path.to_str().unwrap().to_owned()),
-            port: 0,
-        })
-        .await
-        .unwrap();
+    assert!(
+        dialer
+            .dial_tcp(&Address {
+                host: Host::Domain(sock_path.to_str().unwrap().to_owned()),
+                port: 0,
+            })
+            .await
+            .is_err()
+    );
+    let mut stream = zurvan_net::connect_uds(&uds_addr).await.unwrap();
     stream.write_all(b"ping").await.unwrap();
     let mut resp = [0_u8; 4];
     stream.read_exact(&mut resp).await.unwrap();
