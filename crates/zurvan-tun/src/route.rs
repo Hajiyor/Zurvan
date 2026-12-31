@@ -70,7 +70,7 @@ pub struct RouteAction {
 
 pub fn build_route_plan(cfg: &TunRouteConfig) -> Vec<RouteAction> {
     let mut actions = Vec::new();
-    if !cfg.auto_route {
+    if !cfg.auto_route || !crate::device::is_valid_interface_name(&cfg.interface) {
         return actions;
     }
 
@@ -85,9 +85,6 @@ pub fn build_route_plan(cfg: &TunRouteConfig) -> Vec<RouteAction> {
                 cfg.bypass_fwmark, cfg.route_table
             ),
         });
-        if !crate::device::is_valid_interface_name(&cfg.interface) {
-            return actions;
-        }
         actions.push(RouteAction {
             apply_cmd: format!(
                 "ip route replace default dev {} table {}",

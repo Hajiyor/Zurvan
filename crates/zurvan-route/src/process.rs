@@ -485,6 +485,7 @@ fn macos_lookup(local_addr: SocketAddr, network: Network) -> Option<ProcessInfo>
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    #[allow(clippy::struct_field_names)]
     struct ProcFileInfo {
         fi_openflags: u32,
         fi_status: u32,
@@ -495,6 +496,7 @@ fn macos_lookup(local_addr: SocketAddr, network: Network) -> Option<ProcessInfo>
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    #[allow(clippy::struct_field_names)]
     struct InSockInfoPrefix {
         insi_fport: i32,
         insi_lport: i32,
@@ -696,7 +698,7 @@ fn macos_build_process_info(pid: u32, uid: u32) -> ProcessInfo {
     #[allow(unsafe_code)]
     let len = unsafe {
         libc::proc_pidpath(
-            pid as libc::c_int,
+            pid.cast_signed(),
             path_buf.as_mut_ptr().cast::<std::ffi::c_void>(),
             u32::try_from(path_buf.len()).unwrap_or(4096),
         )

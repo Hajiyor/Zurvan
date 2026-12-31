@@ -89,7 +89,7 @@ sub_rule = "https-special"
 domain = ["special.example"]
 outbound = "lb"
 "#,
-        zrs_path.display()
+        zrs_path.display().to_string().replace('\\', "/")
     );
 
     let cfg = load_from_str(&toml_cfg, Some(ConfigFormat::Toml)).unwrap();
