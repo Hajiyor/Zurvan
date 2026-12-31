@@ -76,7 +76,7 @@ fn open_utun_socket(requested_name: &str) -> Result<(OwnedFd, String)> {
     let ctl_id = unsafe {
         let mut info: libc::ctl_info = std::mem::zeroed();
         for (dst, &src) in info.ctl_name.iter_mut().zip(UTUN_CONTROL_NAME.iter()) {
-            *dst = src as libc::c_char;
+            *dst = src.cast_signed();
         }
         if libc::ioctl(owned_fd.as_raw_fd(), libc::CTLIOCGINFO, &raw mut info) < 0 {
             return Err(ZurvanError::Io(io::Error::last_os_error()));

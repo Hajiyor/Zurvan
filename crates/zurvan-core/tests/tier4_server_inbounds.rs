@@ -196,8 +196,8 @@ type = "direct"
 [route]
 final = "direct"
 "#,
-        cert = cert_path.display(),
-        key = key_path.display()
+        cert = cert_path.display().to_string().replace('\\', "/"),
+        key = key_path.display().to_string().replace('\\', "/")
     );
 
     let cfg = load_from_str(&cfg_toml, Some(ConfigFormat::Toml)).unwrap();
