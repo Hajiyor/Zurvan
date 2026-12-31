@@ -3431,7 +3431,24 @@ fn build_fakeip_from_config(cfg: &Config) -> Option<Arc<FakeIpPool>> {
 fn build_inbound_sniff_map(cfg: &Config) -> BTreeMap<String, (bool, bool)> {
     cfg.inbounds
         .iter()
-        .map(|ib| (ib.tag.clone(), (ib.sniff, ib.sniff_override_destination)))
+        .map(|ib| {
+            // Fixed-target DNS tunnel inbounds forward opaque inner streams (e.g.
+            // Shadowsocks/VLESS) to a local backend; sniffing them wastes latency
+            // and would overwrite the IP `target_addr` with a sniffed SNI.
+            let is_fixed_dns_tunnel = matches!(
+                &ib.settings,
+                InboundSettings::DnsTunnel {
+                    target_addr: Some(_),
+                    ..
+                }
+            );
+            let entry = if is_fixed_dns_tunnel {
+                (false, false)
+            } else {
+                (ib.sniff, ib.sniff_override_destination)
+            };
+            (ib.tag.clone(), entry)
+        })
         .collect()
 }
 
@@ -3633,12 +3650,45 @@ fn build_router_from_config(cfg: &Config) -> Result<Router> {
         }
     }
 
-    let specs: Vec<RuleSpec> = cfg
-        .route
-        .rules
+    let mut specs: Vec<RuleSpec> = Vec::new();
+    if let Some(direct_tag) = cfg
+        .outbounds
         .iter()
-        .filter_map(|r| compile_rule_spec(r, &loaded_rule_sets))
-        .collect();
+        .find(|o| matches!(o.settings, OutboundSettings::Direct { .. }))
+        .map(|o| o.tag.clone())
+    {
+        for ib in &cfg.inbounds {
+            if let InboundSettings::DnsTunnel {
+                target_addr: Some(raw_ta),
+                ..
+            } = &ib.settings
+                && let Ok(addr) = raw_ta.parse::<SocketAddr>()
+                && addr.ip().is_loopback()
+            {
+                let has_explicit_rule = cfg
+                    .route
+                    .rules
+                    .iter()
+                    .any(|r| r.inbound.iter().any(|t| t == &ib.tag));
+                if !has_explicit_rule {
+                    specs.push(RuleSpec {
+                        outbound: direct_tag.clone(),
+                        action: RouteActionKind::Route,
+                        inbounds: vec![ib.tag.clone()],
+                        ip_cidrs: vec![IpNet::from(addr.ip())],
+                        ports: vec![addr.port()],
+                        ..RuleSpec::default()
+                    });
+                }
+            }
+        }
+    }
+    specs.extend(
+        cfg.route
+            .rules
+            .iter()
+            .filter_map(|r| compile_rule_spec(r, &loaded_rule_sets)),
+    );
 
     let mut sub_specs: BTreeMap<String, Vec<RuleSpec>> = BTreeMap::new();
     for (name, rules) in &cfg.route.sub_rules {
@@ -4684,5 +4734,75 @@ mod missing_ruleset_tests {
             compile_rule_spec(&rule, &loaded).is_none(),
             "rule referencing missing rule-set must not degrade to match-all"
         );
+    }
+
+    #[test]
+    fn dns_tunnel_loopback_target_bypasses_private_block_and_disables_sniff() {
+        let toml_src = r#"
+[[inbounds]]
+tag = "dns-tunnel-dnstt"
+type = "dns-tunnel"
+listen = "127.0.0.1"
+listen_port = 25301
+sniff = true
+sniff_override_destination = true
+protocol = "dnstt"
+domain = "t.example.com"
+target_addr = "127.0.0.34:443"
+
+[[inbounds]]
+tag = "regular-socks"
+type = "socks"
+listen = "127.0.0.1"
+listen_port = 10808
+sniff = true
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[[outbounds]]
+tag = "block"
+type = "block"
+
+[route]
+final = "direct"
+
+[[route.rules]]
+ip_cidr = ["127.0.0.0/8"]
+outbound = "block"
+"#;
+        let cfg = zurvan_config::parse_from_str(toml_src, zurvan_config::ConfigFormat::Toml)
+            .expect("valid config");
+        let sniff_map = build_inbound_sniff_map(&cfg);
+        assert_eq!(sniff_map.get("dns-tunnel-dnstt"), Some(&(false, false)));
+        assert_eq!(sniff_map.get("regular-socks"), Some(&(true, false)));
+
+        let router = build_router_from_config(&cfg).expect("router");
+        let loopback_ip: std::net::IpAddr = "127.0.0.34".parse().unwrap();
+
+        let dns_ctx = RouteContext {
+            inbound_tag: "dns-tunnel-dnstt",
+            network: zurvan_common::Network::Tcp,
+            protocol: Some("dns-tunnel"),
+            domain: None,
+            dest_ip: Some(loopback_ip),
+            dest_port: 443,
+            source_ip: None,
+            source_port: None,
+            user_id: None,
+            process_name: None,
+            process_uid: None,
+            wifi_ssid: None,
+            wifi_bssid: None,
+        };
+        assert_eq!(router.route(&dns_ctx).outbound.as_ref(), "direct");
+
+        // Regular inbounds remain blocked from reaching 127.0.0.34:443 (anti-SSRF preserved).
+        let socks_ctx = RouteContext {
+            inbound_tag: "regular-socks",
+            ..dns_ctx
+        };
+        assert_eq!(router.route(&socks_ctx).outbound.as_ref(), "block");
     }
 }
