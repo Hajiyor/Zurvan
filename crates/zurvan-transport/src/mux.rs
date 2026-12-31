@@ -143,7 +143,7 @@ impl MuxSession {
                                 Ok(()) => {}
                                 Err(mpsc::error::TrySendError::Full(data)) => {
                                     if tokio::time::timeout(
-                                        std::time::Duration::from_secs(3),
+                                        std::time::Duration::from_millis(100),
                                         tx.send(data),
                                     )
                                     .await

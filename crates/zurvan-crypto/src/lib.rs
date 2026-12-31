@@ -132,4 +132,21 @@ mod tests {
         let caps = HardwareCryptoCaps::detect();
         assert_ne!(caps.arch, "");
     }
+
+    #[test]
+    fn x25519_checked_rejects_low_order_key_and_replay_filter_fails_closed() {
+        let kp = X25519Keypair::generate();
+        assert!(kp.diffie_hellman_checked(&[0_u8; 32]).is_none());
+
+        let other = X25519Keypair::generate();
+        assert!(kp.diffie_hellman_checked(other.public_bytes()).is_some());
+
+        let filter = ReplayFilter::new(Duration::from_secs(60), 64);
+        for i in 0..64_u32 {
+            assert!(filter.check_and_insert(&i.to_le_bytes()));
+        }
+        // Capacity reached inside window: new token rejected, old token still rejected
+        assert!(!filter.check_and_insert(b"overflow-token"));
+        assert!(!filter.check_and_insert(&0_u32.to_le_bytes()));
+    }
 }

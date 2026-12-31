@@ -156,9 +156,16 @@ where
                     return Poll::Ready(Err(ZurvanError::Cancelled));
                 }
 
+                const MAX_POLL_ITERS: usize = 16;
                 let mut made_progress = false;
+                let mut iters = 0_usize;
 
                 loop {
+                    if iters >= MAX_POLL_ITERS {
+                        cx.waker().wake_by_ref();
+                        break;
+                    }
+                    iters += 1;
                     let mut iter_ready = false;
 
                     match a_to_b.poll_transfer(cx, a, b, counters, true, try_fast_path) {

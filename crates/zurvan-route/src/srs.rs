@@ -327,11 +327,23 @@ fn read_domain_item(cur: &mut Cursor<'_>, rule: &mut SrsRuleData) -> Result<()> 
         let mut label_idx = 0_usize;
         let mut next_node_id = 1_usize;
 
+        const MAX_SRS_V1_NODES: usize = 262_144;
+        const MAX_SRS_V1_DEPTH: usize = 256;
         while let Some(prefix) = queue.pop_front() {
+            if prefix.len() >= MAX_SRS_V1_DEPTH {
+                return Err(ZurvanError::Protocol(
+                    "SRS domain trie depth exceeds limit".into(),
+                ));
+            }
             while bm_idx < max_bits && !bitvec_get(&label_bits, bm_idx) {
                 let Some(&byte) = labels.get(label_idx) else {
                     break;
                 };
+                if next_node_id > MAX_SRS_V1_NODES {
+                    return Err(ZurvanError::Protocol(
+                        "SRS domain trie node count exceeds limit".into(),
+                    ));
+                }
                 label_idx += 1;
                 bm_idx += 1;
                 let mut child = Vec::with_capacity(prefix.len() + 1);
@@ -373,7 +385,15 @@ fn read_domain_item(cur: &mut Cursor<'_>, rule: &mut SrsRuleData) -> Result<()> 
     )))
 }
 
-fn read_rule_entry(cur: &mut Cursor<'_>) -> Result<SrsRuleEntry> {
+const MAX_SRS_INFLATED_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SRS_RULE_DEPTH: usize = 16;
+
+fn read_rule_entry(cur: &mut Cursor<'_>, depth: usize) -> Result<SrsRuleEntry> {
+    if depth > MAX_SRS_RULE_DEPTH {
+        return Err(ZurvanError::Protocol(
+            "SRS logical rule nesting depth exceeds limit".into(),
+        ));
+    }
     let rule_type = cur.read_u8()?;
     match rule_type {
         0 => {
@@ -459,7 +479,7 @@ fn read_rule_entry(cur: &mut Cursor<'_>) -> Result<SrsRuleEntry> {
                 .map_err(|_| ZurvanError::Protocol("SRS logical subrule overflow".into()))?;
             let mut sub_rules = Vec::with_capacity(count.min(256));
             for _ in 0..count {
-                sub_rules.push(read_rule_entry(cur)?);
+                sub_rules.push(read_rule_entry(cur, depth + 1)?);
             }
             let invert = cur.read_u8()? != 0;
             Ok(SrsRuleEntry::Logical(SrsLogicalRule {
@@ -547,10 +567,16 @@ pub fn decode_srs(raw: &[u8]) -> Result<SrsDecoded> {
             "unsupported SRS version: {version}"
         )));
     }
-    let mut zlib = ZlibDecoder::new(&raw[4..]);
+    let zlib = ZlibDecoder::new(&raw[4..]);
     let mut inflated = Vec::new();
-    zlib.read_to_end(&mut inflated)
+    zlib.take(MAX_SRS_INFLATED_BYTES + 1)
+        .read_to_end(&mut inflated)
         .map_err(|e| ZurvanError::Protocol(format!("SRS zlib inflate failed: {e}")))?;
+    if inflated.len() as u64 > MAX_SRS_INFLATED_BYTES {
+        return Err(ZurvanError::Protocol(
+            "SRS inflated payload exceeds size limit".into(),
+        ));
+    }
 
     let mut cur = Cursor::new(&inflated);
     let rule_count = usize::try_from(cur.read_uvarint()?)
@@ -561,7 +587,7 @@ pub fn decode_srs(raw: &[u8]) -> Result<SrsDecoded> {
         ..SrsDecoded::default()
     };
     for _ in 0..rule_count {
-        let entry = read_rule_entry(&mut cur)?;
+        let entry = read_rule_entry(&mut cur, 0)?;
         apply_rule_entry(entry, &mut compiler, &mut decoded);
     }
     decoded.data = compiler.finish();

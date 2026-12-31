@@ -38,14 +38,20 @@ impl ApiServer {
     }
 
     pub async fn serve(self, cancel: CancellationToken) {
+        let sem = Arc::new(tokio::sync::Semaphore::new(128));
         loop {
             tokio::select! {
                 () = cancel.cancelled() => break,
                 res = self.listener.accept() => {
                     let Ok((stream, _peer)) = res else { break };
+                    let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let cp = Arc::clone(&self.cp);
                     let child_cancel = cancel.child_token();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         if let Err(err) = Box::pin(handle_connection(stream, cp, child_cancel)).await {
                             debug!(error = %err, "API client connection closed");
                         }
@@ -63,7 +69,13 @@ async fn handle_connection(
     cancel: CancellationToken,
 ) -> Result<()> {
     let mut peek_buf = vec![0_u8; 8192];
-    let n = stream.peek(&mut peek_buf).await.map_err(ZurvanError::Io)?;
+    let n = tokio::time::timeout(Duration::from_secs(10), stream.peek(&mut peek_buf))
+        .await
+        .map_err(|_| ZurvanError::Timeout {
+            operation: "api header peek",
+            duration: Duration::from_secs(10),
+        })?
+        .map_err(ZurvanError::Io)?;
     if n == 0 {
         return Ok(());
     }
@@ -96,6 +108,30 @@ async fn handle_connection(
             )
             .await;
         }
+        // Reject cross-origin WebSocket upgrades (CSWSH defense)
+        let origin_ok = head_only.lines().all(|line| {
+            let Some((k, v)) = line.split_once(':') else {
+                return true;
+            };
+            if !k.trim().eq_ignore_ascii_case("origin") {
+                return true;
+            }
+            let o = v.trim();
+            o.starts_with("http://127.0.0.1")
+                || o.starts_with("http://localhost")
+                || o.starts_with("http://[::1]")
+                || o.starts_with("https://127.0.0.1")
+                || o.starts_with("https://localhost")
+        });
+        if !origin_ok {
+            return write_http_response(
+                &mut stream,
+                "403 Forbidden",
+                "application/json",
+                r#"{"error":"cross-origin websocket rejected"}"#,
+            )
+            .await;
+        }
         if !is_supported_ws_path(peek_path) {
             return write_http_response(
                 &mut stream,
@@ -110,8 +146,15 @@ async fn handle_connection(
 
     let mut req_buf = Vec::with_capacity(4096);
     let mut chunk = [0_u8; 8192];
+    let read_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let header_end = loop {
-        let read_n = stream.read(&mut chunk).await.map_err(ZurvanError::Io)?;
+        let read_n = tokio::time::timeout_at(read_deadline, stream.read(&mut chunk))
+            .await
+            .map_err(|_| ZurvanError::Timeout {
+                operation: "api header read",
+                duration: Duration::from_secs(15),
+            })?
+            .map_err(ZurvanError::Io)?;
         if read_n == 0 {
             break None;
         }
@@ -155,7 +198,13 @@ async fn handle_connection(
     }
     let total_needed = hdr_pos + 4 + content_length;
     while req_buf.len() < total_needed {
-        let read_n = stream.read(&mut chunk).await.map_err(ZurvanError::Io)?;
+        let read_n = tokio::time::timeout_at(read_deadline, stream.read(&mut chunk))
+            .await
+            .map_err(|_| ZurvanError::Timeout {
+                operation: "api body read",
+                duration: Duration::from_secs(15),
+            })?
+            .map_err(ZurvanError::Io)?;
         if read_n == 0 {
             break;
         }
@@ -266,11 +315,23 @@ async fn handle_connection(
                 json!({ "proxies": proxies }).to_string(),
             )
         }
-        ("GET", "/api/v1/users") => (
-            "200 OK",
-            "application/json",
-            serde_json::to_string(&cp.list_users()).unwrap_or_else(|_| "[]".to_owned()),
-        ),
+        ("GET", "/api/v1/users") => {
+            let users: Vec<serde_json::Value> = cp
+                .list_users()
+                .into_iter()
+                .map(|u| {
+                    json!({
+                        "id": u.id,
+                        "inbound_tag": u.inbound_tag,
+                    })
+                })
+                .collect();
+            (
+                "200 OK",
+                "application/json",
+                serde_json::to_string(&users).unwrap_or_else(|_| "[]".to_owned()),
+            )
+        }
         ("POST", "/api/v1/users") => match serde_json::from_str::<DynamicUser>(body) {
             Ok(user) => match cp.add_user(user) {
                 Ok(()) => ("200 OK", "application/json", r#"{"ok":true}"#.to_owned()),
@@ -350,7 +411,8 @@ async fn handle_connection(
                 .unwrap_or_else(|| zurvan_core::DEFAULT_PING_URL.to_owned());
             let timeout_ms = query_param(query, "timeout")
                 .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(5000);
+                .unwrap_or(5000)
+                .clamp(100, 30_000);
             if let Some(engine) = cp.engine() {
                 let snap = engine.snapshot();
                 if let Some(ob) = snap.outbounds.get(&name) {
@@ -397,10 +459,12 @@ async fn handle_connection(
             let name = percent_decode_simple(raw_name);
             let timeout_ms = query_param(query, "timeout")
                 .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(5000);
+                .unwrap_or(5000)
+                .clamp(100, 30_000);
             let count = query_param(query, "count")
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(1);
+                .unwrap_or(1)
+                .clamp(1, 20);
             if let Some(engine) = cp.engine() {
                 let snap = engine.snapshot();
                 let ep = snap
@@ -487,7 +551,10 @@ fn extract_auth_header(headers: &str) -> Option<&str> {
             return None;
         }
         let trimmed = v.trim();
-        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        if trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+        {
             Some(trimmed[7..].trim())
         } else {
             Some(trimmed)

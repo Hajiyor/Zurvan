@@ -346,7 +346,6 @@ impl Inbound for MieruInbound {
     fn start(&self, cancel: CancellationToken) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let listener = TcpListener::bind(self.config.bind_addr).await?;
-            let key = derive_mieru_key(&self.config.username, &self.config.password);
             info!(
                 tag = %self.config.tag,
                 addr = %self.config.bind_addr,
@@ -400,15 +399,6 @@ impl Inbound for MieruInbound {
                                 if cipher.decrypt(Nonce::from_slice(&nonce0), ct.as_slice()).is_ok() {
                                     matched = Some((entry.key().clone(), c2s, s2c));
                                     break;
-                                }
-                            }
-                            if matched.is_none()
-                                && let Ok((c2s, s2c)) =
-                                    derive_mieru_session_keys(&key, &client_nonce, &server_nonce)
-                            {
-                                let cipher = ChaCha20Poly1305::new((&c2s).into());
-                                if cipher.decrypt(Nonce::from_slice(&nonce0), ct.as_slice()).is_ok() {
-                                    matched = Some(("default".to_owned(), c2s, s2c));
                                 }
                             }
                             let Some((user_name, rx_key, tx_key)) = matched else {

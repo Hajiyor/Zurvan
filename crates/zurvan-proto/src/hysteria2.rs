@@ -305,7 +305,9 @@ pub fn decode_hy2_udp_fragment(raw: &[u8]) -> Result<Hy2UdpFragment> {
     })
 }
 
-type ReassemblySlot = (u8, String, BTreeMap<u8, Bytes>);
+type ReassemblySlot = (u8, String, BTreeMap<u8, Bytes>, std::time::Instant);
+
+const HY2_REASSEMBLY_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug)]
 pub struct Hy2UdpReassembler {
@@ -322,25 +324,35 @@ impl Hy2UdpReassembler {
     }
 
     pub fn push(&self, frag: Hy2UdpFragment) -> Option<(String, Bytes)> {
-        if frag.frag_count <= 1 {
+        if frag.frag_count == 0 || frag.frag_id >= frag.frag_count {
+            return None;
+        }
+        if frag.frag_count == 1 {
             return Some((frag.address, frag.payload));
         }
+        let now = std::time::Instant::now();
         let key = (frag.session_id, frag.packet_id);
         if !self.in_flight.contains_key(&key) && self.in_flight.len() >= self.max_in_flight {
-            return None;
+            self.in_flight
+                .retain(|_, slot| now.saturating_duration_since(slot.3) < HY2_REASSEMBLY_TTL);
+            if self.in_flight.len() >= self.max_in_flight {
+                return None;
+            }
         }
         let mut complete = false;
         {
-            let mut entry = self
-                .in_flight
-                .entry(key)
-                .or_insert_with(|| (frag.frag_count, frag.address.clone(), BTreeMap::new()));
+            let mut entry = self.in_flight.entry(key).or_insert_with(|| {
+                (frag.frag_count, frag.address.clone(), BTreeMap::new(), now)
+            });
+            if entry.0 != frag.frag_count {
+                return None;
+            }
             entry.2.insert(frag.frag_id, frag.payload);
             if entry.2.len() == usize::from(entry.0) {
                 complete = true;
             }
         }
-        if complete && let Some((_, (_, addr, parts))) = self.in_flight.remove(&key) {
+        if complete && let Some((_, (_, addr, parts, _))) = self.in_flight.remove(&key) {
             let total: usize = parts.values().map(Bytes::len).sum();
             let mut combined = BytesMut::with_capacity(total);
             for part in parts.into_values() {

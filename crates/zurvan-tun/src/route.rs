@@ -85,6 +85,9 @@ pub fn build_route_plan(cfg: &TunRouteConfig) -> Vec<RouteAction> {
                 cfg.bypass_fwmark, cfg.route_table
             ),
         });
+        if !crate::device::is_valid_interface_name(&cfg.interface) {
+            return actions;
+        }
         actions.push(RouteAction {
             apply_cmd: format!(
                 "ip route replace default dev {} table {}",
@@ -107,7 +110,7 @@ pub fn build_route_plan(cfg: &TunRouteConfig) -> Vec<RouteAction> {
         }
         for iface in &cfg.excluded_interfaces {
             let trimmed = iface.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || !crate::device::is_valid_interface_name(trimmed) {
                 continue;
             }
             actions.push(RouteAction {
@@ -244,6 +247,11 @@ fn run_ip_batch(cmds: &[&str], force: bool) -> zurvan_common::Result<()> {
     let mut v4_script = String::new();
     let mut v6_script = String::new();
     for cmd in cmds {
+        if cmd.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0) {
+            return Err(zurvan_common::ZurvanError::Other(
+                "rejected control character in ip batch command".into(),
+            ));
+        }
         if let Some(rest) = cmd.strip_prefix("ip -6 ") {
             v6_script.push_str(rest);
             v6_script.push('\n');

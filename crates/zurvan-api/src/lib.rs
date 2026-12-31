@@ -76,6 +76,16 @@ mod tests {
         );
         let add_resp = http_request(addr, &add_req).await;
         assert!(add_resp.starts_with("HTTP/1.1 200 OK"));
+        let users_resp = http_request(
+            addr,
+            "GET /api/v1/users HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\n\r\n",
+        )
+        .await;
+        assert!(users_resp.contains("\"alice\""));
+        assert!(!users_resp.contains("uuid-1"));
+        assert!(!cp.authorize(Some("short")));
+        assert!(!cp.authorize(Some("secret-token-extra")));
+        assert!(cp.authorize(Some("secret-token")));
         cp.record_user_traffic("alice", 1024, 4096);
 
         let stats_resp = http_request(

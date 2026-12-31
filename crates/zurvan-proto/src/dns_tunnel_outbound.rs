@@ -543,6 +543,8 @@ impl Inbound for DnsTunnelInbound {
                         down_notify: Arc<tokio::sync::Notify>,
                         authenticated: bool,
                         stream_started: bool,
+                        user_id: Option<String>,
+                        peer_ip: std::net::IpAddr,
                         last_activity: std::time::Instant,
                         sess_cancel: CancellationToken,
                     }
@@ -582,6 +584,13 @@ impl Inbound for DnsTunnelInbound {
                                 });
 
                                 if is_login {
+                                    if let Some(existing) = sessions.get(&uid_byte)
+                                        && existing.authenticated
+                                        && existing.peer_ip != peer.ip()
+                                        && !self.users.is_empty()
+                                    {
+                                        continue;
+                                    }
                                     if let Some(old) = sessions.remove(&uid_byte) {
                                         old.sess_cancel.cancel();
                                     }
@@ -592,6 +601,8 @@ impl Inbound for DnsTunnelInbound {
                                         down_notify: Arc::new(tokio::sync::Notify::new()),
                                         authenticated: self.users.is_empty(),
                                         stream_started: false,
+                                        user_id: None,
+                                        peer_ip: peer.ip(),
                                         last_activity: std::time::Instant::now(),
                                         sess_cancel: cancel.child_token(),
                                     });
@@ -626,14 +637,18 @@ impl Inbound for DnsTunnelInbound {
                                         down_notify: Arc::new(tokio::sync::Notify::new()),
                                         authenticated: self.users.is_empty(),
                                         stream_started: false,
+                                        user_id: None,
+                                        peer_ip: peer.ip(),
                                         last_activity: std::time::Instant::now(),
                                         sess_cancel: cancel.child_token(),
                                     }
                                 });
+                                if sess.authenticated && sess.peer_ip != peer.ip() {
+                                    continue;
+                                }
                                 sess.last_activity = std::time::Instant::now();
 
                                 let mut data_to_write = assembled;
-                                let mut authed_user_id: Option<String> = None;
 
                                 if !data_to_write.is_empty() && !sess.authenticated {
                                     if data_to_write.len() >= 6 && data_to_write[..4] == DNS_TUNNEL_AUTH_MAGIC {
@@ -643,7 +658,8 @@ impl Inbound for DnsTunnelInbound {
                                             && let Some(uid) = self.users.get(tok).map(|e| e.value().clone())
                                         {
                                             sess.authenticated = true;
-                                            authed_user_id = Some(uid);
+                                            sess.user_id = Some(uid);
+                                            sess.peer_ip = peer.ip();
                                             data_to_write = data_to_write[6 + tlen..].to_vec();
                                         } else {
                                             continue;
@@ -662,7 +678,7 @@ impl Inbound for DnsTunnelInbound {
 
                                     let mut meta = self.make_meta();
                                     meta.source = peer;
-                                    if let Some(uid) = authed_user_id {
+                                    if let Some(uid) = sess.user_id.clone() {
                                         meta.user_id = Some(uid.into());
                                     }
                                     let h = Arc::clone(&self.handler);
@@ -696,7 +712,10 @@ impl Inbound for DnsTunnelInbound {
                                                 () = sc_r.cancelled() => break,
                                                 nres = bridge_r.read(&mut rbuf) => {
                                                     match nres {
-                                                        Ok(0) | Err(_) => break,
+                                                        Ok(0) | Err(_) => {
+                                                            sc_r.cancel();
+                                                            break;
+                                                        }
                                                         Ok(nr) => {
                                                             let mut dq = down_buf_ref.lock().await;
                                                             if dq.len() + nr <= 65536 {

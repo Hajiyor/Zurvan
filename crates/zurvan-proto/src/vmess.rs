@@ -1123,7 +1123,21 @@ impl VmessAuthReplayFilter {
         }
     }
 
-    fn check_and_insert(&mut self, auth_id: [u8; 16]) -> bool {
+    fn contains(&mut self, auth_id: &[u8; 16]) -> bool {
+        let now = std::time::Instant::now();
+        while let Some((old_id, ts)) = self.order.front() {
+            if now.saturating_duration_since(*ts) > Duration::from_secs(240) {
+                let old = *old_id;
+                self.order.pop_front();
+                self.seen.remove(&old);
+            } else {
+                break;
+            }
+        }
+        self.seen.contains(auth_id)
+    }
+
+    fn insert(&mut self, auth_id: [u8; 16]) -> bool {
         let now = std::time::Instant::now();
         while let Some((old_id, ts)) = self.order.front() {
             if now.saturating_duration_since(*ts) > Duration::from_secs(240)
@@ -1161,7 +1175,7 @@ pub async fn accept_vmess_aead(
         .await
         .map_err(ZurvanError::Io)?;
     if let Ok(mut filter) = global_vmess_auth_filter().lock()
-        && !filter.check_and_insert(auth_id)
+        && filter.contains(&auth_id)
     {
         return Err(ZurvanError::Protocol("VMess AuthID replay detected".into()));
     }
@@ -1195,6 +1209,11 @@ pub async fn accept_vmess_aead(
     let Some((user_idx, cmd_key)) = matched else {
         return Err(ZurvanError::Protocol("VMess AEAD AuthID mismatch".into()));
     };
+    if let Ok(mut filter) = global_vmess_auth_filter().lock()
+        && !filter.insert(auth_id)
+    {
+        return Err(ZurvanError::Protocol("VMess AuthID replay detected".into()));
+    }
 
     let mut len_and_nonce = [0_u8; 26];
     stream

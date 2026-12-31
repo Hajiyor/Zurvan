@@ -84,9 +84,13 @@ impl ParsedPingUrl {
             (authority.to_owned(), default_port)
         };
 
-        if host.is_empty() {
+        if host.is_empty()
+            || host.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'@')
+            || !path.starts_with('/')
+            || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        {
             return Err(ZurvanError::Other(format!(
-                "ping URL '{raw}' has an empty host"
+                "ping URL '{raw}' contains invalid characters"
             )));
         }
 
@@ -174,7 +178,8 @@ pub async fn tcp_ping(
 ) -> TcpPingResult {
     let tag = tag.into();
     let server = server.into();
-    let samples = count.max(1);
+    let samples = count.clamp(1, 20);
+    let timeout = timeout.clamp(Duration::from_millis(100), Duration::from_secs(30));
 
     let addrs = match zurvan_net::resolve_host_cached(&server, port, timeout).await {
         Ok(a) => a,

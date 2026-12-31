@@ -365,4 +365,27 @@ port_range = ["443:80"]
         let from_sub = parse_subscription(&b64_sub).unwrap();
         assert_eq!(from_sub.len(), uris.len());
     }
+
+    #[test]
+    fn subscription_handles_multibyte_utf8_and_strips_local_paths() {
+        // Multi-byte UTF-8 where byte index 7 splits a codepoint (no panic)
+        let bad_sub = "aaaééé\nvless://550e8400-e29b-41d4-a716-446655440000@example.com:443#ok";
+        assert!(parse_subscription(bad_sub).is_err());
+
+        let ssh_uri = "ssh://alice:pw@example.com:22?pk_path=/etc/passwd&host_key=SHA256:abc#s";
+        let ssh_ob = parse_share_uri(ssh_uri).unwrap();
+        if let OutboundSettings::Ssh { private_key_path, .. } = ssh_ob.settings {
+            assert!(private_key_path.is_none());
+        } else {
+            panic!("expected SSH outbound");
+        }
+
+        let ts_uri = "tailscale://key@control.example.com?state_dir=/tmp/evil#ts";
+        let ts_ob = parse_share_uri(ts_uri).unwrap();
+        if let OutboundSettings::Tailscale { state_dir, .. } = ts_ob.settings {
+            assert!(state_dir.is_none());
+        } else {
+            panic!("expected Tailscale outbound");
+        }
+    }
 }

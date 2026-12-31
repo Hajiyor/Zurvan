@@ -114,11 +114,18 @@ impl DnsUpstream for UdpUpstream {
 
             let mut buf = vec![0_u8; 4096];
             let expected_id = query.id();
+            let expected_q = query.queries().first().map(|q| (q.name(), q.query_type()));
             let resp = tokio::time::timeout(self.timeout, async {
                 loop {
                     let n = socket.recv(&mut buf).await?;
                     if let Ok(msg) = Message::from_bytes(&buf[..n])
                         && msg.id() == expected_id
+                        && msg.message_type() == hickory_proto::op::MessageType::Response
+                        && expected_q.is_none_or(|(name, qtype)| {
+                            msg.queries()
+                                .first()
+                                .is_none_or(|mq| mq.name() == name && mq.query_type() == qtype)
+                        })
                     {
                         return Ok::<Message, ZurvanError>(msg);
                     }
@@ -270,25 +277,54 @@ fn shared_root_cert_store() -> Arc<rustls::RootCertStore> {
     }))
 }
 
-fn make_dns_tls_client_config(alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
-    let mut cfg = rustls::ClientConfig::builder()
+const MAX_DOH_RESPONSE_BYTES: u64 = 128 * 1024;
+
+fn make_dns_tls_client_config(alpn: &[&[u8]]) -> Result<Arc<rustls::ClientConfig>> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| ZurvanError::Protocol(format!("DNS TLS config init failed: {err}")))?
         .with_root_certificates(shared_root_cert_store())
         .with_no_client_auth();
     cfg.alpn_protocols = alpn.iter().map(|a| (*a).to_vec()).collect();
-    Arc::new(cfg)
+    Ok(Arc::new(cfg))
 }
 
-fn build_dns_tls_client_config(alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
+fn build_dns_tls_client_config(alpn: &[&[u8]]) -> Result<Arc<rustls::ClientConfig>> {
     static H1_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     static DOT_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     static DOQ_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     static H3_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
 
     match alpn {
-        [b"http/1.1"] => Arc::clone(H1_CFG.get_or_init(|| make_dns_tls_client_config(&[b"http/1.1"]))),
-        [b"dot"] => Arc::clone(DOT_CFG.get_or_init(|| make_dns_tls_client_config(&[b"dot"]))),
-        [b"doq"] => Arc::clone(DOQ_CFG.get_or_init(|| make_dns_tls_client_config(&[b"doq"]))),
-        [b"h3"] => Arc::clone(H3_CFG.get_or_init(|| make_dns_tls_client_config(&[b"h3"]))),
+        [b"http/1.1"] => {
+            if let Some(cfg) = H1_CFG.get() {
+                return Ok(Arc::clone(cfg));
+            }
+            let cfg = make_dns_tls_client_config(&[b"http/1.1"])?;
+            Ok(Arc::clone(H1_CFG.get_or_init(|| cfg)))
+        }
+        [b"dot"] => {
+            if let Some(cfg) = DOT_CFG.get() {
+                return Ok(Arc::clone(cfg));
+            }
+            let cfg = make_dns_tls_client_config(&[b"dot"])?;
+            Ok(Arc::clone(DOT_CFG.get_or_init(|| cfg)))
+        }
+        [b"doq"] => {
+            if let Some(cfg) = DOQ_CFG.get() {
+                return Ok(Arc::clone(cfg));
+            }
+            let cfg = make_dns_tls_client_config(&[b"doq"])?;
+            Ok(Arc::clone(DOQ_CFG.get_or_init(|| cfg)))
+        }
+        [b"h3"] => {
+            if let Some(cfg) = H3_CFG.get() {
+                return Ok(Arc::clone(cfg));
+            }
+            let cfg = make_dns_tls_client_config(&[b"h3"])?;
+            Ok(Arc::clone(H3_CFG.get_or_init(|| cfg)))
+        }
         other => make_dns_tls_client_config(other),
     }
 }
@@ -510,7 +546,12 @@ fn parse_h3_doh_response(raw: &[u8]) -> Result<Vec<u8>> {
             0x01 => {
                 if payload.len() >= 3 && payload[0] == 0x00 && payload[1] == 0x00 {
                     let b = payload[2];
-                    if matches!(b, 0xDA..=0xDC | 0xFF) {
+                    // RFC 9204 QPACK static table :status entries (1-byte 0xC0|idx):
+                    // 24=103, 25=200, 26=304(0xDA), 27=404(0xDB), 28=503(0xDC);
+                    // extended 0xFF + cont: 63=100, 64=204, 65=206, 66=302, 67=400, 68=403, 69=421, 70=425, 71=500
+                    let non_2xx = matches!(b, 0xD8 | 0xDA..=0xDC)
+                        || (b == 0xFF && payload.get(3).is_some_and(|&c| c == 0 || matches!(c, 3..=8)));
+                    if non_2xx {
                         return Err(ZurvanError::Protocol(
                             "DoH3 HTTP non-2xx status".to_owned(),
                         ));
@@ -537,7 +578,7 @@ async fn exchange_doh3(
     timeout: Duration,
 ) -> Result<Message> {
     let fut = async {
-        let tls_cfg = build_dns_tls_client_config(&[b"h3"]);
+        let tls_cfg = build_dns_tls_client_config(&[b"h3"])?;
         let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
             .map_err(|e| ZurvanError::Other(format!("DoH3 QUIC config failed: {e}")))?;
         let client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
@@ -600,6 +641,15 @@ impl DnsUpstream for DoHUpstream {
 
     fn exchange<'a>(&'a self, query: &'a Message) -> BoxFuture<'a, Result<Message>> {
         Box::pin(async move {
+            if self.host.is_empty()
+                || self.host.bytes().any(|b| b <= 0x20 || b == 0x7f)
+                || !self.path.starts_with('/')
+                || self.path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            {
+                return Err(ZurvanError::Protocol(
+                    "invalid DoH host or path header characters".to_owned(),
+                ));
+            }
             let wire = query
                 .to_bytes()
                 .map_err(|err| ZurvanError::Protocol(format!("DNS encode failed: {err}")))?;
@@ -614,7 +664,7 @@ impl DnsUpstream for DoHUpstream {
                 let raw_stream = self.dialer.dial_tcp(&self.server).await?;
                 let mut raw = Vec::new();
                 if self.use_tls {
-                    let tls_cfg = build_dns_tls_client_config(&[b"http/1.1"]);
+                    let tls_cfg = build_dns_tls_client_config(&[b"http/1.1"])?;
                     let connector = tokio_rustls::TlsConnector::from(tls_cfg);
                     let sni = parse_server_name(&self.host)?;
                     let mut tls_stream = connector
@@ -624,12 +674,23 @@ impl DnsUpstream for DoHUpstream {
                     tls_stream.write_all(req.as_bytes()).await?;
                     tls_stream.write_all(&wire).await?;
                     tls_stream.flush().await?;
-                    tls_stream.read_to_end(&mut raw).await?;
+                    tls_stream
+                        .take(MAX_DOH_RESPONSE_BYTES + 1)
+                        .read_to_end(&mut raw)
+                        .await?;
                 } else {
                     let mut stream = raw_stream;
                     stream.write_all(req.as_bytes()).await?;
                     stream.write_all(&wire).await?;
-                    stream.read_to_end(&mut raw).await?;
+                    stream
+                        .take(MAX_DOH_RESPONSE_BYTES + 1)
+                        .read_to_end(&mut raw)
+                        .await?;
+                }
+                if raw.len() as u64 > MAX_DOH_RESPONSE_BYTES {
+                    return Err(ZurvanError::Protocol(
+                        "DoH HTTP response exceeds size limit".to_owned(),
+                    ));
                 }
                 let body = parse_doh_http_response(&raw)?;
                 Message::from_bytes(&body)
@@ -673,7 +734,7 @@ impl DoTUpstream {
         dialer: Arc<dyn Dialer>,
         timeout: Duration,
     ) -> Result<Self> {
-        let tls_config = build_dns_tls_client_config(&[b"dot"]);
+        let tls_config = build_dns_tls_client_config(&[b"dot"])?;
         Ok(Self {
             tag: tag.into(),
             server_name: server_name.into(),
@@ -791,7 +852,7 @@ impl DnsUpstream for DoQUpstream {
                 .map_err(|_| ZurvanError::Protocol("DNS query exceeds 64 KiB".to_owned()))?;
 
             let fut = async {
-                let tls_cfg = build_dns_tls_client_config(&[b"doq"]);
+                let tls_cfg = build_dns_tls_client_config(&[b"doq"])?;
                 let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
                     .map_err(|e| ZurvanError::Other(format!("DoQ QUIC config failed: {e}")))?;
                 let client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));

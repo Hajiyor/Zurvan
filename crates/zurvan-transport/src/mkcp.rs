@@ -392,7 +392,11 @@ impl MkcpListener {
                         if seg.cmd != MKCP_CMD_PUSH {
                             continue;
                         }
+                        const MAX_MKCP_SESSIONS: usize = 1024;
                         sessions.retain(|_, tx| !tx.is_closed());
+                        if sessions.len() >= MAX_MKCP_SESSIONS {
+                            continue;
+                        }
                         let (seg_tx, mut seg_rx) = mpsc::channel::<MkcpSegment>(128);
                         let _ = seg_tx.try_send(seg);
                         sessions.insert(key, seg_tx);

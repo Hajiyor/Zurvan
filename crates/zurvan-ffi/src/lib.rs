@@ -130,100 +130,121 @@ pub extern "C" fn zurvan_start(config_utf8: *const c_char) -> c_int {
 #[allow(unsafe_code, clippy::not_unsafe_ptr_arg_deref)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_start_live(config_utf8: *const c_char, bind_sockets: c_int) -> c_int {
-    if config_utf8.is_null() {
-        return -1;
-    }
+    std::panic::catch_unwind(|| {
+        if config_utf8.is_null() {
+            return -1;
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            emit_ffi_log(LOG_LEVEL_ERROR, "zurvan_start_live called re-entrantly on tokio thread");
+            return -8;
+        }
 
-    let Ok(cfg_str) = unsafe { CStr::from_ptr(config_utf8) }.to_str() else {
-        return -2;
-    };
-    let Ok(parsed) = load_from_str(cfg_str, None) else {
-        return -3;
-    };
-    let Some(rt) = runtime() else {
-        return -4;
-    };
+        let Ok(cfg_str) = unsafe { CStr::from_ptr(config_utf8) }.to_str() else {
+            return -2;
+        };
+        let Ok(parsed) = load_from_str(cfg_str, None) else {
+            return -3;
+        };
+        let Some(rt) = runtime() else {
+            return -4;
+        };
 
-    let Ok(_lifecycle_guard) = lifecycle_lock().lock() else {
-        emit_ffi_log(LOG_LEVEL_ERROR, "lifecycle lock poisoned during start");
-        return -5;
-    };
-
-    let prev_engine = {
-        let Ok(mut guard) = state().lock() else {
+        let Ok(_lifecycle_guard) = lifecycle_lock().lock() else {
+            emit_ffi_log(LOG_LEVEL_ERROR, "lifecycle lock poisoned during start");
             return -5;
         };
-        guard.engine.take()
-    };
-    if let Some(old) = prev_engine {
-        let _ = rt.block_on(old.shutdown(Duration::from_millis(500)));
-    }
 
-    let profile = RuntimeTuningProfile::active();
-    let tracker = ConnectionTracker::new(TrackerConfig {
-        max_connections: profile.max_connections,
-        ..TrackerConfig::default()
-    });
-    let start_res = rt.block_on(ZurvanEngine::start(
-        parsed,
-        Arc::clone(&tracker),
-        bind_sockets != 0,
-    ));
-    match start_res {
-        Ok(engine) => {
+        let prev_engine = {
             let Ok(mut guard) = state().lock() else {
                 return -5;
             };
-            guard.engine = Some(Arc::new(engine));
-            guard.tracker = Some(tracker);
-            drop(guard);
-            emit_ffi_log(LOG_LEVEL_INFO, "zurvan engine started");
-            0
+            guard.engine.take()
+        };
+        if let Some(old) = prev_engine {
+            let _ = rt.block_on(old.shutdown(Duration::from_millis(500)));
         }
-        Err(err) => {
-            emit_ffi_log(LOG_LEVEL_ERROR, &format!("zurvan engine start failed: {err}"));
-            -6
+
+        let profile = RuntimeTuningProfile::active();
+        let tracker = ConnectionTracker::new(TrackerConfig {
+            max_connections: profile.max_connections,
+            ..TrackerConfig::default()
+        });
+        let start_res = rt.block_on(ZurvanEngine::start(
+            parsed,
+            Arc::clone(&tracker),
+            bind_sockets != 0,
+        ));
+        match start_res {
+            Ok(engine) => {
+                let engine = Arc::new(engine);
+                if let Ok(mut guard) = state().lock() {
+                    guard.engine = Some(engine);
+                    guard.tracker = Some(tracker);
+                    drop(guard);
+                    emit_ffi_log(LOG_LEVEL_INFO, "zurvan engine started");
+                    0
+                } else {
+                    let _ = rt.block_on(engine.shutdown(Duration::from_millis(500)));
+                    -5
+                }
+            }
+            Err(err) => {
+                emit_ffi_log(LOG_LEVEL_ERROR, &format!("zurvan engine start failed: {err}"));
+                -6
+            }
         }
-    }
+    })
+    .unwrap_or(-9)
 }
 
 #[allow(unsafe_code, clippy::not_unsafe_ptr_arg_deref)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_reload(config_utf8: *const c_char) -> c_int {
-    if config_utf8.is_null() {
-        return -1;
-    }
+    std::panic::catch_unwind(|| {
+        if config_utf8.is_null() {
+            return -1;
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            emit_ffi_log(LOG_LEVEL_ERROR, "zurvan_reload called re-entrantly on tokio thread");
+            return -8;
+        }
 
-    let Ok(cfg_str) = unsafe { CStr::from_ptr(config_utf8) }.to_str() else {
-        return -2;
-    };
-    let Ok(parsed) =
-        load_from_str(cfg_str, Some(ConfigFormat::Toml)).or_else(|_| load_from_str(cfg_str, None))
-    else {
-        return -3;
-    };
-    let Some(rt) = runtime() else {
-        return -4;
-    };
-    let engine = {
-        let Ok(guard) = state().lock() else {
+        let Ok(cfg_str) = unsafe { CStr::from_ptr(config_utf8) }.to_str() else {
+            return -2;
+        };
+        let Ok(parsed) =
+            load_from_str(cfg_str, Some(ConfigFormat::Toml)).or_else(|_| load_from_str(cfg_str, None))
+        else {
+            return -3;
+        };
+        let Some(rt) = runtime() else {
+            return -4;
+        };
+        let Ok(_lifecycle_guard) = lifecycle_lock().lock() else {
+            emit_ffi_log(LOG_LEVEL_ERROR, "lifecycle lock poisoned during reload");
             return -5;
         };
-        let Some(eng) = guard.engine.clone() else {
-            return -6;
+        let engine = {
+            let Ok(guard) = state().lock() else {
+                return -5;
+            };
+            let Some(eng) = guard.engine.clone() else {
+                return -6;
+            };
+            eng
         };
-        eng
-    };
-    match rt.block_on(engine.reload(parsed)) {
-        Ok(_) => {
-            emit_ffi_log(LOG_LEVEL_INFO, "zurvan engine reloaded");
-            0
+        match rt.block_on(engine.reload(parsed)) {
+            Ok(_) => {
+                emit_ffi_log(LOG_LEVEL_INFO, "zurvan engine reloaded");
+                0
+            }
+            Err(err) => {
+                emit_ffi_log(LOG_LEVEL_ERROR, &format!("zurvan engine reload failed: {err}"));
+                -7
+            }
         }
-        Err(err) => {
-            emit_ffi_log(LOG_LEVEL_ERROR, &format!("zurvan engine reload failed: {err}"));
-            -7
-        }
-    }
+    })
+    .unwrap_or(-9)
 }
 
 #[allow(unsafe_code)]
@@ -288,34 +309,41 @@ pub extern "C" fn zurvan_set_protect_path(path_utf8: *const c_char) -> c_int {
 #[allow(unsafe_code, clippy::not_unsafe_ptr_arg_deref)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_ping_uri(uri_utf8: *const c_char, timeout_ms: u64) -> *mut c_char {
-    if uri_utf8.is_null() {
-        return std::ptr::null_mut();
-    }
+    std::panic::catch_unwind(|| {
+        if uri_utf8.is_null() {
+            return std::ptr::null_mut();
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return CString::new("{\"error\":\"re-entrant call on tokio thread\"}")
+                .map_or(std::ptr::null_mut(), CString::into_raw);
+        }
 
-    let Ok(uri_str) = unsafe { CStr::from_ptr(uri_utf8) }.to_str() else {
-        return std::ptr::null_mut();
-    };
-    let Ok(outbound) = zurvan_config::parse_share_uri(uri_str) else {
-        return CString::new("{\"error\":\"invalid share URI\"}")
-            .map_or(std::ptr::null_mut(), CString::into_raw);
-    };
-    let Some((host, port)) = zurvan_core::extract_outbound_endpoint(&outbound) else {
-        return CString::new("{\"error\":\"outbound has no remote endpoint\"}")
-            .map_or(std::ptr::null_mut(), CString::into_raw);
-    };
-    let Some(rt) = runtime() else {
-        return std::ptr::null_mut();
-    };
-    let timeout = Duration::from_millis(timeout_ms.clamp(200, 30_000));
-    let res = rt.block_on(zurvan_core::tcp_ping(
-        &outbound.tag,
-        &host,
-        port,
-        timeout,
-        1,
-    ));
-    let json = serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned());
-    CString::new(json).map_or(std::ptr::null_mut(), CString::into_raw)
+        let Ok(uri_str) = unsafe { CStr::from_ptr(uri_utf8) }.to_str() else {
+            return std::ptr::null_mut();
+        };
+        let Ok(outbound) = zurvan_config::parse_share_uri(uri_str) else {
+            return CString::new("{\"error\":\"invalid share URI\"}")
+                .map_or(std::ptr::null_mut(), CString::into_raw);
+        };
+        let Some((host, port)) = zurvan_core::extract_outbound_endpoint(&outbound) else {
+            return CString::new("{\"error\":\"outbound has no remote endpoint\"}")
+                .map_or(std::ptr::null_mut(), CString::into_raw);
+        };
+        let Some(rt) = runtime() else {
+            return std::ptr::null_mut();
+        };
+        let timeout = Duration::from_millis(timeout_ms.clamp(200, 30_000));
+        let res = rt.block_on(zurvan_core::tcp_ping(
+            &outbound.tag,
+            &host,
+            port,
+            timeout,
+            1,
+        ));
+        let json = serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned());
+        CString::new(json).map_or(std::ptr::null_mut(), CString::into_raw)
+    })
+    .unwrap_or(std::ptr::null_mut())
 }
 
 #[allow(unsafe_code)]
@@ -377,29 +405,36 @@ pub extern "C" fn zurvan_query_stats() -> *mut c_char {
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn zurvan_stop() -> c_int {
-    let Ok(_lifecycle_guard) = lifecycle_lock().lock() else {
-        return -2;
-    };
-    emit_ffi_log(LOG_LEVEL_INFO, "zurvan engine stopping");
-    let engine = {
-        let Ok(mut guard) = state().lock() else {
+    std::panic::catch_unwind(|| {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            emit_ffi_log(LOG_LEVEL_ERROR, "zurvan_stop called re-entrantly on tokio thread");
+            return -8;
+        }
+        let Ok(_lifecycle_guard) = lifecycle_lock().lock() else {
             return -2;
         };
-        guard.tracker = None;
-        guard.attached_tun_fd = None;
-        guard.protect_cb = None;
-        guard.log_cb = None;
-        guard.engine.take()
-    };
-    zurvan_tun::set_attached_tun_fd(None);
-    zurvan_net::set_socket_protector(None);
-    zurvan_net::set_protect_socket_path(None);
-    if let Some(eng) = engine
-        && let Some(rt) = runtime()
-    {
-        let _ = rt.block_on(eng.shutdown(Duration::from_millis(500)));
-    }
-    0
+        emit_ffi_log(LOG_LEVEL_INFO, "zurvan engine stopping");
+        let engine = {
+            let Ok(mut guard) = state().lock() else {
+                return -2;
+            };
+            guard.tracker = None;
+            guard.attached_tun_fd = None;
+            guard.protect_cb = None;
+            guard.log_cb = None;
+            guard.engine.take()
+        };
+        zurvan_tun::set_attached_tun_fd(None);
+        zurvan_net::set_socket_protector(None);
+        zurvan_net::set_protect_socket_path(None);
+        if let Some(eng) = engine
+            && let Some(rt) = runtime()
+        {
+            let _ = rt.block_on(eng.shutdown(Duration::from_millis(500)));
+        }
+        0
+    })
+    .unwrap_or(-9)
 }
 
 #[allow(unsafe_code, clippy::not_unsafe_ptr_arg_deref)]

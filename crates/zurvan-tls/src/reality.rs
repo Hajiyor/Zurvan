@@ -227,12 +227,32 @@ impl RealityServer {
                 pos: 0,
                 inner: stream,
             };
-            let tls_stream = tls_server.accept(prefixed).await?;
+            let tls_stream = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ZurvanError::Cancelled),
+                res = tokio::time::timeout(
+                    self.config.handshake_timeout,
+                    tls_server.accept(prefixed),
+                ) => res.map_err(|_| ZurvanError::Timeout {
+                    operation: "REALITY TLS server accept",
+                    duration: self.config.handshake_timeout,
+                })??,
+            };
             return Ok(RealityAcceptOutcome::Authorized(Box::new(tls_stream)));
         }
 
-        let mut dest_stream = TcpStream::connect(self.config.dest).await?;
-        dest_stream.write_all(&peek_buf).await?;
+        let mut dest_stream = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ZurvanError::Cancelled),
+            res = tokio::time::timeout(self.config.handshake_timeout, async {
+                let mut s = TcpStream::connect(self.config.dest).await?;
+                s.write_all(&peek_buf).await?;
+                Ok::<TcpStream, std::io::Error>(s)
+            }) => res.map_err(|_| ZurvanError::Timeout {
+                operation: "REALITY fallback connect",
+                duration: self.config.handshake_timeout,
+            })??,
+        };
         let counters = TrafficCounters::new();
         let stats = copy_bidirectional_pooled(
             &mut stream,
@@ -263,7 +283,7 @@ impl RealityServer {
 
         let fields = extract_reality_client_hello_fields(record)?;
 
-        let shared = self.keypair.diffie_hellman(&fields.x25519_pub);
+        let shared = self.keypair.diffie_hellman_checked(&fields.x25519_pub)?;
         let auth_key = derive_reality_auth_key(&shared, &fields.random).ok()?;
 
         let rec_len = usize::from(u16::from_be_bytes([record[3], record[4]]));

@@ -126,6 +126,7 @@ struct UnackedSegment {
     packet: Bytes,
     sent_at: Instant,
     retries: u8,
+    sacked: bool,
 }
 
 #[derive(Debug)]
@@ -366,6 +367,7 @@ impl AsyncWrite for TunTcpStream {
                 packet: pkt,
                 sent_at: Instant::now(),
                 retries: 0,
+                sacked: false,
             });
         }
         Poll::Ready(Ok(chunk_len))
@@ -431,6 +433,7 @@ impl AsyncWrite for TunTcpStream {
                         packet: frozen,
                         sent_at: Instant::now(),
                         retries: 0,
+                        sacked: false,
                     });
                 }
             } else {
@@ -536,6 +539,9 @@ impl TunNetStack {
     }
 
     fn handle_icmp(&self, icmp: IcmpPacketView<'_>) -> Result<()> {
+        if is_non_routable_tun_dest(icmp.dst, self.config.broadcast_v4) {
+            return Ok(());
+        }
         let is_echo_req = matches!(
             (icmp.src, icmp.icmp_type, icmp.code),
             (IpAddr::V4(_), 8, 0) | (IpAddr::V6(_), 128, 0)
@@ -559,7 +565,18 @@ impl TunNetStack {
         let now = Instant::now();
 
         if (seg.flags & tcp_flags::RST) != 0 {
-            if let Some((_, flow)) = self.tcp_flows.remove(&key) {
+            let rst_valid = self.tcp_flows.get(&key).is_some_and(|flow| {
+                let expected = flow.client_ack.load(Ordering::Acquire);
+                let win = flow
+                    .to_app_tx
+                    .as_ref()
+                    .map_or(65_535_u32, |tx| (tx.capacity() * usize::from(flow.negotiated_mss)) as u32)
+                    .max(65_535);
+                seg.seq.wrapping_sub(expected) <= win
+            });
+            if rst_valid
+                && let Some((_, flow)) = self.tcp_flows.remove(&key)
+            {
                 flow.peer_rst.store(true, Ordering::Release);
                 if let Ok(mut w) = flow.write_waker.lock()
                     && let Some(waker) = w.take()
@@ -679,7 +696,7 @@ impl TunNetStack {
                 },
             );
 
-            if self.new_tcp_tx.try_send(stream).is_err() {
+            let Ok(permit) = self.new_tcp_tx.try_reserve() else {
                 self.tcp_flows.remove(&key);
                 if let Ok(rst) = build_tcp_packet(
                     key.dst,
@@ -693,7 +710,7 @@ impl TunNetStack {
                     let _ = self.egress_tx.try_send(rst.freeze());
                 }
                 return Ok(());
-            }
+            };
 
             if let Ok(mut q) = unacked.lock() {
                 q.push_back(UnackedSegment {
@@ -702,9 +719,11 @@ impl TunNetStack {
                     packet: syn_ack.clone(),
                     sent_at: now,
                     retries: 0,
+                    sacked: false,
                 });
             }
             let _ = self.egress_tx.try_send(syn_ack);
+            permit.send(stream);
             return Ok(());
         }
 
@@ -714,50 +733,56 @@ impl TunNetStack {
             if (seg.flags & tcp_flags::ACK) != 0 {
                 let mut retransmit_pkt: Option<Bytes> = None;
                 let mut should_wake = false;
-                if seq_le(entry.last_peer_ack, seg.ack) {
+                let server_seq_now = entry.server_seq.load(Ordering::Acquire);
+                let ack_in_range =
+                    seq_le(entry.last_peer_ack, seg.ack) && seq_le(seg.ack, server_seq_now);
+                if ack_in_range {
                     let scaled_win =
                         (u32::from(seg.window) << entry.peer_wscale).min(MAX_TCP_WINDOW);
                     let old_win = entry.peer_window.swap(scaled_win, Ordering::AcqRel);
                     if scaled_win > old_win {
                         should_wake = true;
                     }
-                }
-                let unacked_ref = Arc::clone(&entry.unacked);
-                if let Ok(mut q) = unacked_ref.lock() {
-                    while let Some(front) = q.front() {
-                        if seq_le(front.seq_end, seg.ack) {
-                            q.pop_front();
-                            should_wake = true;
-                        } else {
-                            break;
+                    let unacked_ref = Arc::clone(&entry.unacked);
+                    if let Ok(mut q) = unacked_ref.lock() {
+                        while let Some(front) = q.front() {
+                            if seq_le(front.seq_end, seg.ack) {
+                                q.pop_front();
+                                should_wake = true;
+                            } else {
+                                break;
+                            }
                         }
-                    }
-                    if !sack_blocks.is_empty() && !q.is_empty() {
-                        let before = q.len();
-                        q.retain(|unacked_seg| {
-                            !sack_blocks.iter().any(|&(left, right)| {
-                                seq_le(left, unacked_seg.seq_start)
-                                    && seq_le(unacked_seg.seq_end, right)
-                            })
-                        });
-                        if q.len() < before {
-                            should_wake = true;
+                        if !sack_blocks.is_empty() && !q.is_empty() {
+                            for unacked_seg in q.iter_mut() {
+                                if !unacked_seg.sacked
+                                    && sack_blocks.iter().any(|&(left, right)| {
+                                        seq_lt(left, right)
+                                            && seq_le(entry.last_peer_ack, left)
+                                            && seq_le(right, server_seq_now)
+                                            && seq_le(left, unacked_seg.seq_start)
+                                            && seq_le(unacked_seg.seq_end, right)
+                                    })
+                                {
+                                    unacked_seg.sacked = true;
+                                }
+                            }
                         }
-                    }
-                    if seg.payload.is_empty() && !q.is_empty() && seg.ack == entry.last_peer_ack {
-                        entry.dup_ack_count = entry.dup_ack_count.saturating_add(1);
-                        if entry.dup_ack_count == 3
-                            && let Some(oldest) = q.front_mut()
-                        {
-                            oldest.sent_at = now;
-                            retransmit_pkt = Some(oldest.packet.clone());
+                        if seg.payload.is_empty() && !q.is_empty() && seg.ack == entry.last_peer_ack {
+                            entry.dup_ack_count = entry.dup_ack_count.saturating_add(1);
+                            if entry.dup_ack_count == 3
+                                && let Some(oldest) = q.iter_mut().find(|s| !s.sacked)
+                            {
+                                oldest.sent_at = now;
+                                retransmit_pkt = Some(oldest.packet.clone());
+                                entry.dup_ack_count = 0;
+                            }
+                        } else if seq_lt(entry.last_peer_ack, seg.ack) {
+                            entry.last_peer_ack = seg.ack;
+                            entry.peer_ack.store(seg.ack, Ordering::Release);
                             entry.dup_ack_count = 0;
+                            should_wake = true;
                         }
-                    } else if seq_lt(entry.last_peer_ack, seg.ack) {
-                        entry.last_peer_ack = seg.ack;
-                        entry.peer_ack.store(seg.ack, Ordering::Release);
-                        entry.dup_ack_count = 0;
-                        should_wake = true;
                     }
                 }
                 if should_wake
@@ -779,7 +804,17 @@ impl TunNetStack {
                         match tx.try_send(Bytes::copy_from_slice(seg.payload)) {
                             Ok(()) => {
                                 expected = expected.wrapping_add(seg.payload.len() as u32);
-                                while let Some(next_chunk) = entry.ooo_segments.remove(&expected) {
+                                while let Some((&ooo_seq, _)) = entry.ooo_segments.iter().find(|&(&s, _)| seq_le(s, expected)) {
+                                    let Some(mut next_chunk) = entry.ooo_segments.remove(&ooo_seq) else {
+                                        break;
+                                    };
+                                    let overlap = expected.wrapping_sub(ooo_seq) as usize;
+                                    if overlap >= next_chunk.len() {
+                                        continue;
+                                    }
+                                    if overlap > 0 {
+                                        next_chunk = next_chunk.slice(overlap..);
+                                    }
                                     let chunk_len = next_chunk.len() as u32;
                                     let send_res = entry
                                         .to_app_tx

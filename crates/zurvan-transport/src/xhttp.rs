@@ -465,6 +465,15 @@ impl XhttpSessionRegistry {
         mpsc::Receiver<Bytes>,
     )> {
         let id = session_id.into();
+        const MAX_XHTTP_SESSIONS: usize = 4096;
+        if self.sessions.len() >= MAX_XHTTP_SESSIONS {
+            self.reap_idle();
+            if self.sessions.len() >= MAX_XHTTP_SESSIONS {
+                return Err(ZurvanError::Protocol(
+                    "XHTTP session table at capacity".into(),
+                ));
+            }
+        }
         if self.sessions.contains_key(&id) {
             return Err(ZurvanError::Protocol(format!(
                 "duplicate XHTTP session id '{id}'"
@@ -1346,7 +1355,15 @@ pub async fn accept_xhttp_h2_with_registry<S: zurvan_common::ProxyStream>(
             let sid = suffix.split('/').next().unwrap_or("default").to_owned();
             break (sid, cur_respond);
         } else if cur_req.method() == http::Method::POST {
-            early_posts.push((cur_req, cur_respond));
+            const MAX_EARLY_POSTS: usize = 64;
+            if early_posts.len() < MAX_EARLY_POSTS {
+                early_posts.push((cur_req, cur_respond));
+            } else if let Ok(r) = http::Response::builder()
+                .status(http::StatusCode::TOO_MANY_REQUESTS)
+                .body(())
+            {
+                let _ = cur_respond.send_response(r, true);
+            }
         } else if let Ok(r) = http::Response::builder()
             .status(http::StatusCode::METHOD_NOT_ALLOWED)
             .body(())
@@ -1421,18 +1438,14 @@ fn spawn_xhttp_post_handler(
     let req_sid = parts.next().unwrap_or("");
     let seq_opt = parts.next().and_then(|s| s.parse::<u64>().ok());
     let target_sess = if !req_sid.is_empty() && req_sid != loop_session.id {
-        match loop_registry.get(req_sid) {
-            Some(s) => s,
-            None => {
-                if let Ok(r) = http::Response::builder()
-                    .status(http::StatusCode::NOT_FOUND)
-                    .body(())
-                {
-                    let _ = up_respond.send_response(r, true);
-                }
-                return;
-            }
+        let _ = loop_registry;
+        if let Ok(r) = http::Response::builder()
+            .status(http::StatusCode::FORBIDDEN)
+            .body(())
+        {
+            let _ = up_respond.send_response(r, true);
         }
+        return;
     } else {
         Arc::clone(loop_session)
     };

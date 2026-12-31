@@ -820,15 +820,26 @@ fn cmd_run(opts: RunOptions<'_>) -> ExitCode {
                 Ok(zurvan_core::SignalEvent::Reload) => {
                     if let Some(path) = config_path {
                         match load_from_file(path, format.map(Into::into)) {
-                            Ok(new_cfg) => match engine.reload(new_cfg).await {
-                                Ok(diff) => println!(
-                                    "Reloaded '{}' (+{} -{} listeners).",
-                                    path.display(),
-                                    diff.added.len(),
-                                    diff.removed.len()
-                                ),
-                                Err(err) => eprintln!("error: hot reload failed: {err}"),
-                            },
+                            Ok(new_cfg) => {
+                                #[cfg(feature = "full")]
+                                let reload_res = runtime_services
+                                    .control_plane
+                                    .trigger_reload(new_cfg)
+                                    .await
+                                    .map(|()| engine.snapshot().generation);
+                                #[cfg(not(feature = "full"))]
+                                let reload_res = engine
+                                    .reload(new_cfg)
+                                    .await
+                                    .map(|_| engine.snapshot().generation);
+                                match reload_res {
+                                    Ok(generation) => println!(
+                                        "Reloaded '{}' (generation {generation}).",
+                                        path.display(),
+                                    ),
+                                    Err(err) => eprintln!("error: hot reload failed: {err}"),
+                                }
+                            }
                             Err(err) => eprintln!("error: failed to parse reloaded config: {err}"),
                         }
                     }

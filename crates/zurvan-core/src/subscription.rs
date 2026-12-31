@@ -12,10 +12,19 @@ use zurvan_tls::{TlsClient, TlsClientOptions};
 
 use crate::ping::ParsedPingUrl;
 
+const MAX_FETCH_BYTES: u64 = 32 * 1024 * 1024;
+
 pub async fn fetch_url_bytes(url: &str, timeout: Duration) -> Result<Vec<u8>> {
     let mut current = url.to_owned();
+    let mut ever_tls = false;
     for _ in 0..5 {
         let parsed = ParsedPingUrl::parse(&current)?;
+        if ever_tls && !parsed.tls {
+            return Err(ZurvanError::Protocol(format!(
+                "refusing HTTPS-to-HTTP redirect downgrade to '{current}'"
+            )));
+        }
+        ever_tls |= parsed.tls;
         let raw_tcp = zurvan_net::connect_tcp_host(&parsed.host, parsed.port, timeout).await?;
         let mut stream: BoxedStream = if parsed.tls {
             let tls_client = TlsClient::new(TlsClientOptions {
@@ -46,9 +55,15 @@ pub async fn fetch_url_bytes(url: &str, timeout: Duration) -> Result<Vec<u8>> {
             stream.flush().await.map_err(ZurvanError::Io)?;
             let mut raw = Vec::with_capacity(16 * 1024);
             stream
+                .take(MAX_FETCH_BYTES + 1)
                 .read_to_end(&mut raw)
                 .await
                 .map_err(ZurvanError::Io)?;
+            if raw.len() as u64 > MAX_FETCH_BYTES {
+                return Err(ZurvanError::Protocol(format!(
+                    "HTTP response from '{current}' exceeds {MAX_FETCH_BYTES} byte limit"
+                )));
+            }
             Ok::<Vec<u8>, ZurvanError>(raw)
         })
         .await
@@ -86,7 +101,8 @@ pub async fn fetch_url_bytes(url: &str, timeout: Duration) -> Result<Vec<u8>> {
                 loc
             } else {
                 let scheme = if parsed.tls { "https" } else { "http" };
-                format!("{scheme}://{host_hdr}{loc}")
+                let sep = if loc.starts_with('/') { "" } else { "/" };
+                format!("{scheme}://{host_hdr}{sep}{loc}")
             };
             continue;
         }
@@ -131,6 +147,11 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>> {
         }
         if input.len() < size {
             return Err(ZurvanError::Protocol("truncated chunked HTTP body".into()));
+        }
+        if out.len().saturating_add(size) as u64 > MAX_FETCH_BYTES {
+            return Err(ZurvanError::Protocol(
+                "chunked HTTP body exceeds size limit".into(),
+            ));
         }
         out.extend_from_slice(&input[..size]);
         input = &input[size..];

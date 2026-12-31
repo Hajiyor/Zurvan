@@ -73,7 +73,12 @@ pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> 
         cfg.inbounds.push(InboundConfig {
             tag: "mixed-in".to_owned(),
             listen: "127.0.0.1".to_owned(),
-            listen_port: mp as u16,
+            listen_port: u16::try_from(mp).map_err(|_| {
+                ConfigError::Validation(vec![crate::error::ValidationIssue::new(
+                    "mixed-port",
+                    format!("Clash mixed-port out of range: {mp}"),
+                )])
+            })?,
             sniff: true,
             sniff_override_destination: true,
             sockopt: None,
@@ -87,7 +92,12 @@ pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> 
         cfg.inbounds.push(InboundConfig {
             tag: "socks-in".to_owned(),
             listen: "127.0.0.1".to_owned(),
-            listen_port: sp as u16,
+            listen_port: u16::try_from(sp).map_err(|_| {
+                ConfigError::Validation(vec![crate::error::ValidationIssue::new(
+                    "port",
+                    format!("Clash port out of range: {sp}"),
+                )])
+            })?,
             sniff: true,
             sniff_override_destination: false,
             sockopt: None,
@@ -108,7 +118,13 @@ pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> 
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let port = item.get("port").and_then(Value::as_u64).unwrap_or(443) as u16;
+            let port_u64 = item.get("port").and_then(Value::as_u64).unwrap_or(443);
+            let port = u16::try_from(port_u64).map_err(|_| {
+                ConfigError::Validation(vec![crate::error::ValidationIssue::new(
+                    "proxies.port",
+                    format!("Clash proxy port out of range: {port_u64}"),
+                )])
+            })?;
             let tls_on = item.get("tls").and_then(Value::as_bool).unwrap_or(false);
             let sni = item
                 .get("servername")
@@ -417,7 +433,13 @@ fn convert_sing_box(root: &Value) -> Result<ConversionResult, ConfigError> {
                 .and_then(Value::as_str)
                 .unwrap_or("127.0.0.1")
                 .to_owned();
-            let listen_port = item.get("listen_port").and_then(Value::as_u64).unwrap_or(0) as u16;
+            let listen_port_u64 = item.get("listen_port").and_then(Value::as_u64).unwrap_or(0);
+            let listen_port = u16::try_from(listen_port_u64).map_err(|_| {
+                ConfigError::Validation(vec![crate::error::ValidationIssue::new(
+                    "inbounds.listen_port",
+                    format!("sing-box listen_port out of range: {listen_port_u64}"),
+                )])
+            })?;
             let sniff = item.get("sniff").and_then(Value::as_bool).unwrap_or(false);
             let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
             let settings = match kind {
@@ -492,7 +514,10 @@ fn convert_sing_box(root: &Value) -> Result<ConversionResult, ConfigError> {
                             .map(str::to_owned),
                         inet4_address,
                         inet6_address,
-                        mtu: item.get("mtu").and_then(Value::as_u64).map(|v| v as u16),
+                        mtu: item
+                            .get("mtu")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u16::try_from(v).ok()),
                         auto_route: item
                             .get("auto_route")
                             .and_then(Value::as_bool)
@@ -777,7 +802,13 @@ fn convert_xray(root: &Value) -> Result<ConversionResult, ConfigError> {
                 .and_then(Value::as_str)
                 .unwrap_or("127.0.0.1")
                 .to_owned();
-            let listen_port = item.get("port").and_then(Value::as_u64).unwrap_or(0) as u16;
+            let listen_port_u64 = item.get("port").and_then(Value::as_u64).unwrap_or(0);
+            let listen_port = u16::try_from(listen_port_u64).map_err(|_| {
+                ConfigError::Validation(vec![crate::error::ValidationIssue::new(
+                    "inbounds.port",
+                    format!("Xray inbound port out of range: {listen_port_u64}"),
+                )])
+            })?;
             let sniff = item
                 .get("sniffing")
                 .and_then(|s| s.get("enabled"))
@@ -1731,7 +1762,7 @@ fn parse_xray_finalmask(finalmask: Option<&Value>) -> Option<OutboundFinalmaskCo
                         .get("password")
                         .or_else(|| settings.get("key"))
                         .and_then(Value::as_str)
-                        .map(str::to_owned),
+                        .map(SecretString::from),
                     ascii_bias: settings
                         .get("asciiBias")
                         .and_then(Value::as_bool)
@@ -1754,7 +1785,7 @@ fn parse_xray_finalmask(finalmask: Option<&Value>) -> Option<OutboundFinalmaskCo
                     secret: settings
                         .get("secret")
                         .and_then(Value::as_str)
-                        .map(str::to_owned),
+                        .map(SecretString::from),
                 });
             }
         }

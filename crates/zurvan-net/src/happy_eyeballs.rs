@@ -285,14 +285,6 @@ impl HappyEyeballsDialer {
 impl Dialer for HappyEyeballsDialer {
     fn dial_tcp<'a>(&'a self, addr: &'a Address) -> BoxFuture<'a, Result<BoxedStream>> {
         Box::pin(async move {
-            #[cfg(unix)]
-            if let Host::Domain(dom) = &addr.host
-                && (dom.starts_with('/') || dom.starts_with('@'))
-                && let Some(uds_addr) = crate::UdsAddress::parse(dom)
-            {
-                let uds = crate::connect_uds(&uds_addr).await?;
-                return Ok(Box::new(uds) as BoxedStream);
-            }
             let stream = self.connect_tcp(addr).await?;
             if addr.port != 53
                 && let Some(dm) = crate::default_dial_mode()

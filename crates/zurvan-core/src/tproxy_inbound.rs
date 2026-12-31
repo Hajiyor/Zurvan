@@ -279,6 +279,13 @@ impl Inbound for TproxyInbound {
                                     let _ = tx.try_send(payload);
                                     continue;
                                 }
+                                const MAX_TPROXY_UDP_SESSIONS: usize = 4096;
+                                if sessions.len() >= MAX_TPROXY_UDP_SESSIONS {
+                                    sessions.retain(|_, tx| !tx.is_closed());
+                                    if sessions.len() >= MAX_TPROXY_UDP_SESSIONS {
+                                        continue;
+                                    }
+                                }
                                 let (tx, rx) = mpsc::channel(128);
                                 let _ = tx.try_send(payload);
                                 sessions.insert(key, tx);

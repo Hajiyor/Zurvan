@@ -569,7 +569,7 @@ pub enum FinalmaskTcpStepConfig {
     },
     Sudoku {
         #[serde(default)]
-        password: Option<String>,
+        password: Option<SecretString>,
         #[serde(default)]
         ascii_bias: bool,
     },
@@ -585,7 +585,7 @@ pub struct FinalmaskUdpNoiseConfig {
     #[serde(default)]
     pub max_len: Option<usize>,
     #[serde(default)]
-    pub secret: Option<String>,
+    pub secret: Option<SecretString>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

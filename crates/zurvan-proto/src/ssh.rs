@@ -33,6 +33,7 @@ pub struct SshOutboundConfig {
     pub private_key_passphrase: Option<String>,
     pub host_key: Vec<String>,
     pub host_key_algorithms: Vec<String>,
+    pub insecure_ignore_host_key: bool,
     pub client_version: String,
     pub keepalive_interval: Option<Duration>,
     pub keepalive_max: usize,
@@ -52,6 +53,7 @@ impl Default for SshOutboundConfig {
             private_key_passphrase: None,
             host_key: Vec::new(),
             host_key_algorithms: Vec::new(),
+            insecure_ignore_host_key: false,
             client_version: "SSH-2.0-Zurvan_0.1.1".to_owned(),
             keepalive_interval: Some(Duration::from_secs(30)),
             keepalive_max: 3,
@@ -150,7 +152,7 @@ fn read_ssh_string<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
 
 pub fn verify_host_key(server_key: &PublicKey, allowed_keys: &[String]) -> bool {
     if allowed_keys.is_empty() {
-        return true;
+        return false;
     }
     let server_fp_sha256 = server_key.fingerprint(HashAlg::Sha256).to_string();
     let server_openssh = server_key.to_openssh().ok();
@@ -189,6 +191,7 @@ pub fn verify_host_key(server_key: &PublicKey, allowed_keys: &[String]) -> bool 
 
 struct SshClientHandler {
     allowed_host_keys: Vec<String>,
+    insecure_ignore_host_key: bool,
 }
 
 impl russh::client::Handler for SshClientHandler {
@@ -199,7 +202,7 @@ impl russh::client::Handler for SshClientHandler {
         server_public_key: &PublicKeyOrCertificate,
     ) -> impl std::future::Future<Output = std::result::Result<bool, Self::Error>> + Send {
         let key = server_public_key.public_key();
-        let ok = verify_host_key(&key, &self.allowed_host_keys);
+        let ok = self.insecure_ignore_host_key || verify_host_key(&key, &self.allowed_host_keys);
         async move { Ok(ok) }
     }
 }
@@ -408,7 +411,11 @@ impl SshOutbound {
                     russh::client::KeyboardInteractiveAuthResponse::InfoRequest {
                         prompts, ..
                     } => {
-                        let responses = vec![password.clone(); prompts.len()];
+                        let responses = if prompts.len() == 1 && !prompts[0].echo {
+                            vec![password.clone()]
+                        } else {
+                            break;
+                        };
                         ki_res = handle
                             .authenticate_keyboard_interactive_respond(responses)
                             .await
@@ -443,6 +450,7 @@ impl SshOutbound {
         let client_cfg = Arc::new(self.build_client_config());
         let handler = SshClientHandler {
             allowed_host_keys: self.config.host_key.clone(),
+            insecure_ignore_host_key: self.config.insecure_ignore_host_key,
         };
         let mut handle = tokio::time::timeout(
             self.config.connect_timeout,
@@ -746,7 +754,7 @@ mod tests {
         let pub1 = k1.public_key();
         let pub2 = k2.public_key();
 
-        assert!(verify_host_key(pub1, &[]));
+        assert!(!verify_host_key(pub1, &[]));
         assert!(verify_host_key(pub1, &[pub1.to_openssh().unwrap()]));
         assert!(verify_host_key(
             pub1,
@@ -855,6 +863,7 @@ mod tests {
             user: "carol".to_owned(),
             private_key: Some(encrypted_pem),
             private_key_passphrase: Some("my-passphrase".to_owned()),
+            insecure_ignore_host_key: true,
             ..SshOutboundConfig::default()
         });
 
@@ -904,6 +913,7 @@ mod tests {
                 server_port: ssh_addr.port(),
                 user: "dave".to_owned(),
                 password: Some("goodpw".to_owned()),
+                insecure_ignore_host_key: true,
                 ..SshOutboundConfig::default()
             },
             dialer,
@@ -922,6 +932,7 @@ mod tests {
             server_port: ssh_addr.port(),
             user: "dave".to_owned(),
             password: Some("wrongpw".to_owned()),
+            insecure_ignore_host_key: true,
             ..SshOutboundConfig::default()
         });
         assert!(bad_outbound.dial_tcp(&make_meta(echo_addr)).await.is_err());

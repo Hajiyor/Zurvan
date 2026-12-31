@@ -48,7 +48,9 @@ pub fn verify_shadowtls_client_hello_session_id(record: &[u8], password: &str) -
     let sid_start = session_id_len_pos + 1;
     let hmac = ShadowTlsHmac::new(password, &[]);
     match hmac.digest(&record[sid_start..sid_start + 28]) {
-        Ok(expected) => &record[sid_start + 28..sid_start + 32] == expected.as_slice(),
+        Ok(expected) => {
+            zurvan_crypto::constant_time_eq(&record[sid_start + 28..sid_start + 32], &expected)
+        }
         Err(_) => false,
     }
 }
@@ -222,7 +224,7 @@ impl ShadowTlsHmac {
         }
         let (got_tag, payload) = body.split_at(SHADOWTLS_HMAC_LEN);
         let expected = self.digest(payload)?;
-        if got_tag != expected {
+        if !zurvan_crypto::constant_time_eq(got_tag, &expected) {
             return Err(ZurvanError::Protocol(
                 "ShadowTLS v3 record HMAC verification failed".into(),
             ));

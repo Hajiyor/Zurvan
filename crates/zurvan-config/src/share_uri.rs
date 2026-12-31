@@ -642,11 +642,7 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
                         SecretString::new(decode_b64_flex(raw).unwrap_or_else(|| raw.clone()))
                     }
                 });
-            let private_key_path = params
-                .get("pk_path")
-                .or_else(|| params.get("private_key_path"))
-                .filter(|s| !s.is_empty())
-                .cloned();
+            let private_key_path = None;
             let private_key_passphrase = params
                 .get("passphrase")
                 .or_else(|| params.get("private_key_passphrase"))
@@ -1425,7 +1421,7 @@ pub fn parse_subscription(input: &str) -> Result<Vec<OutboundConfig>, ConfigErro
         if l.is_empty() || l.starts_with('#') {
             continue;
         }
-        if l.len() >= 7 && l[..7].eq_ignore_ascii_case("dnst://") {
+        if l.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("dnst://")) {
             outbounds.extend(parse_dnst_uri_chain(l)?);
         } else {
             outbounds.push(parse_share_uri(l)?);
@@ -1603,7 +1599,7 @@ pub fn parse_dnst_uri_chain(uri: &str) -> Result<Vec<OutboundConfig>, ConfigErro
                                 )
                             }
                         }),
-                        private_key_path: params.get("pk_path").cloned(),
+                        private_key_path: None,
                         private_key_passphrase: params
                             .get("passphrase")
                             .cloned()
@@ -1730,10 +1726,7 @@ fn parse_tailscale_uri(rest: &str) -> OutboundConfig {
             control_url,
             auth_key,
             hostname: params.get("hostname").cloned(),
-            state_dir: params
-                .get("state_dir")
-                .or_else(|| params.get("state-dir"))
-                .map(std::path::PathBuf::from),
+            state_dir: None,
             ephemeral: bool_param("ephemeral"),
             exit_node: params
                 .get("exit_node")

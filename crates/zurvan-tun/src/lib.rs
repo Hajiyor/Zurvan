@@ -392,4 +392,27 @@ mod tests {
         let err = stream.read(&mut buf).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
     }
+
+    #[test]
+    fn rejects_injected_interface_names_and_oversized_tcp_options() {
+        let bad_cfg = TunConfig {
+            name: "tun0\nroute".to_owned(),
+            ..TunConfig::default()
+        };
+        assert!(validate_tun_config(&bad_cfg).is_err());
+
+        let bad_route_cfg = TunRouteConfig {
+            interface: "tun0\nflush".to_owned(),
+            ..TunRouteConfig::default()
+        };
+        assert!(build_route_plan(&bad_route_cfg).is_empty() || cfg!(not(target_os = "linux")));
+
+        let cli: SocketAddr = "10.0.0.1:12345".parse().unwrap();
+        let srv: SocketAddr = "10.0.0.2:443".parse().unwrap();
+        let oversized_opts = [0x01_u8; 44];
+        assert!(
+            build_tcp_packet_with_options(cli, srv, 1, 0, tcp_flags::SYN, 65535, &oversized_opts, &[])
+                .is_err()
+        );
+    }
 }

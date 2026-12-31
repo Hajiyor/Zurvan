@@ -17,7 +17,7 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
 };
 use windows_sys::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
+    GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, SetEvent, WaitForMultipleObjects,
@@ -92,7 +92,13 @@ impl WintunApi {
                 .collect();
 
             #[allow(unsafe_code)]
-            let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+            let module = unsafe {
+                LoadLibraryExW(
+                    wide.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
             if !module.is_null() {
                 match Self::bind_symbols(module) {
                     Ok(api) => return Ok((api, path)),
@@ -141,7 +147,7 @@ impl WintunApi {
         let last_err = unsafe { GetLastError() };
 
         Err(ZurvanError::Other(format!(
-            "failed to load wintun.dll (Win32 error {last_err}); place wintun.dll next to zurvan.exe or in %LOCALAPPDATA%\\Zurvan\\wintun.dll"
+            "failed to load wintun.dll (Win32 error {last_err}); place signed wintun.dll next to zurvan.exe or in System32"
         )))
     }
 
@@ -185,15 +191,6 @@ fn wintun_search_paths() -> Vec<PathBuf> {
         && let Some(dir) = exe.parent()
     {
         paths.push(dir.join("wintun.dll"));
-    }
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
-        && !local_app_data.trim().is_empty()
-    {
-        paths.push(
-            PathBuf::from(local_app_data)
-                .join("Zurvan")
-                .join("wintun.dll"),
-        );
     }
     paths
 }

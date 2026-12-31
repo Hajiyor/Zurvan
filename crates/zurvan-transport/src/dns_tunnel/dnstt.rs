@@ -458,8 +458,13 @@ impl DnsttClient {
                 let Ok(query) = build_dns_query(tx_id, &qname, rr_type, edns) else {
                     continue;
                 };
-                let Ok(permit) = Arc::clone(&inflight).acquire_owned().await else {
-                    break;
+                let permit = tokio::select! {
+                    biased;
+                    () = io_cancel.cancelled() => break,
+                    res = Arc::clone(&inflight).acquire_owned() => match res {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
                 };
                 let resolvers_ref = Arc::clone(&resolvers);
                 let domain_ref = domain.clone();

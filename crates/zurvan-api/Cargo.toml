@@ -13,6 +13,7 @@ workspace = true
 zurvan-common.workspace = true
 zurvan-config.workspace = true
 zurvan-core.workspace = true
+blake3.workspace = true
 bytes.workspace = true
 dashmap.workspace = true
 futures-util.workspace = true

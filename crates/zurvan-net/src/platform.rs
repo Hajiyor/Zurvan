@@ -215,6 +215,7 @@ pub fn parse_macos_route_get_default(output: &str) -> Option<(String, Option<std
     iface.map(|name| (name, gateway))
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_linux_proc_net_route(content: &str) -> Option<(String, Option<std::net::IpAddr>)> {
     let mut best: Option<(u32, String, Option<std::net::IpAddr>)> = None;
     for line in content.lines().skip(1) {

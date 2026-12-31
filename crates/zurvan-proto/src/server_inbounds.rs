@@ -522,6 +522,10 @@ impl Inbound for Hysteria2Inbound {
                                                 let tx = if let Some(existing) = sessions.get(&sid) {
                                                     existing.clone()
                                                 } else {
+                                                    const MAX_HY2_UDP_SESSIONS: usize = 256;
+                                                    if sessions.len() >= MAX_HY2_UDP_SESSIONS {
+                                                        continue;
+                                                    }
                                                     let (tx, rx) = tokio::sync::mpsc::channel(64);
                                                     sessions.insert(sid, tx.clone());
                                                     let pkt_conn = Box::new(Hy2InboundUdpConn {
@@ -615,16 +619,20 @@ impl Inbound for Hysteria2Inbound {
                                         return;
                                     }
                                     if !bi_authed.load(std::sync::atomic::Ordering::Acquire) {
-                                        let waited = tokio::time::timeout(
-                                            std::time::Duration::from_secs(3),
-                                            bi_notify.notified(),
-                                        )
-                                        .await;
-                                        if waited.is_err()
-                                            || !bi_authed.load(std::sync::atomic::Ordering::Acquire)
-                                        {
-                                            debug!(tag = %t, %peer, "Hysteria2 TCP stream rejected before auth");
-                                            return;
+                                        let notified = bi_notify.notified();
+                                        tokio::pin!(notified);
+                                        if !bi_authed.load(std::sync::atomic::Ordering::Acquire) {
+                                            let waited = tokio::time::timeout(
+                                                std::time::Duration::from_secs(3),
+                                                &mut notified,
+                                            )
+                                            .await;
+                                            if waited.is_err()
+                                                || !bi_authed.load(std::sync::atomic::Ordering::Acquire)
+                                            {
+                                                debug!(tag = %t, %peer, "Hysteria2 TCP stream rejected before auth");
+                                                return;
+                                            }
                                         }
                                     }
                                     let bi = QuicBiStream::new(send, recv);
@@ -922,7 +930,9 @@ impl Inbound for TuicInbound {
                                             let Some((aid, addr, payload)) = reassembler.push(pkt) else {
                                                 continue;
                                             };
-                                            let _ = udp_table.touch(aid);
+                                            if udp_table.touch(aid).is_err() {
+                                                continue;
+                                            }
                                             let tx = if let Some(existing) = sessions.get(&aid) {
                                                 existing.clone()
                                             } else {
@@ -968,16 +978,20 @@ impl Inbound for TuicInbound {
                                 let bi_user = Arc::clone(&authed_user);
                                 tokio::spawn(async move {
                                     if !bi_authed.load(std::sync::atomic::Ordering::Acquire) {
-                                        let waited = tokio::time::timeout(
-                                            std::time::Duration::from_secs(3),
-                                            bi_notify.notified(),
-                                        )
-                                        .await;
-                                        if waited.is_err()
-                                            || !bi_authed.load(std::sync::atomic::Ordering::Acquire)
-                                        {
-                                            debug!(tag = %t, %peer, "TUIC TCP stream rejected before auth");
-                                            return;
+                                        let notified = bi_notify.notified();
+                                        tokio::pin!(notified);
+                                        if !bi_authed.load(std::sync::atomic::Ordering::Acquire) {
+                                            let waited = tokio::time::timeout(
+                                                std::time::Duration::from_secs(3),
+                                                &mut notified,
+                                            )
+                                            .await;
+                                            if waited.is_err()
+                                                || !bi_authed.load(std::sync::atomic::Ordering::Acquire)
+                                            {
+                                                debug!(tag = %t, %peer, "TUIC TCP stream rejected before auth");
+                                                return;
+                                            }
                                         }
                                     }
                                     let mut hdr = vec![0_u8; 512];

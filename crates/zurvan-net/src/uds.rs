@@ -43,8 +43,15 @@ pub fn bind_uds_listener(addr: &UdsAddress) -> Result<tokio::net::UnixListener> 
 
     match addr {
         UdsAddress::Path { path, mode } => {
-            if path.exists() {
-                let _ = std::fs::remove_file(path);
+            if let Ok(meta) = std::fs::symlink_metadata(path) {
+                use std::os::unix::fs::FileTypeExt as _;
+                if !meta.file_type().is_socket() {
+                    return Err(ZurvanError::Io(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("refusing to remove non-socket path: {}", path.display()),
+                    )));
+                }
+                std::fs::remove_file(path).map_err(ZurvanError::Io)?;
             }
             let listener = tokio::net::UnixListener::bind(path).map_err(ZurvanError::Io)?;
             if let Some(m) = mode {
@@ -65,9 +72,14 @@ pub fn bind_uds_listener(addr: &UdsAddress) -> Result<tokio::net::UnixListener> 
         #[cfg(any(target_os = "linux", target_os = "android"))]
         UdsAddress::PaddedAbstract(name) => {
             use std::os::unix::ffi::OsStrExt as _;
+            if name.len() > 107 {
+                return Err(ZurvanError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "abstract Unix socket name exceeds 107 bytes",
+                )));
+            }
             let mut raw = vec![0_u8; 108];
-            let take = name.len().min(107);
-            raw[1..=take].copy_from_slice(&name.as_bytes()[..take]);
+            raw[1..=name.len()].copy_from_slice(name.as_bytes());
             let os_path = std::ffi::OsStr::from_bytes(&raw);
             tokio::net::UnixListener::bind(os_path).map_err(ZurvanError::Io)
         }
@@ -101,9 +113,14 @@ pub async fn connect_uds(addr: &UdsAddress) -> Result<tokio::net::UnixStream> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         UdsAddress::PaddedAbstract(name) => {
             use std::os::unix::ffi::OsStrExt as _;
+            if name.len() > 107 {
+                return Err(ZurvanError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "abstract Unix socket name exceeds 107 bytes",
+                )));
+            }
             let mut raw = vec![0_u8; 108];
-            let take = name.len().min(107);
-            raw[1..=take].copy_from_slice(&name.as_bytes()[..take]);
+            raw[1..=name.len()].copy_from_slice(name.as_bytes());
             let os_path = std::ffi::OsStr::from_bytes(&raw);
             tokio::net::UnixStream::connect(os_path)
                 .await

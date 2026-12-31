@@ -117,10 +117,18 @@ impl TunDevice for ChannelTunDevice {
     }
 }
 
+pub fn is_valid_interface_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 pub fn validate_tun_config(cfg: &TunConfig) -> Result<()> {
-    if cfg.name.trim().is_empty() || cfg.name.len() > 15 {
+    if !is_valid_interface_name(&cfg.name) {
         return Err(ZurvanError::Other(format!(
-            "invalid TUN interface name '{}': must be 1..=15 chars",
+            "invalid TUN interface name '{}': must be 1..=15 ASCII [A-Za-z0-9._-] chars",
             cfg.name
         )));
     }

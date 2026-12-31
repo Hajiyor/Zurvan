@@ -277,8 +277,11 @@ mod tests {
         let accept_b = listener.accept();
         let (mut stream_b, _) = tokio::try_join!(connect_b, accept_b).unwrap();
 
-        assert!(stream_a.is_splice_eligible());
-        assert!(stream_b.is_splice_eligible());
+        assert_eq!(stream_a.is_splice_eligible(), cfg!(target_os = "linux"));
+        assert_eq!(stream_b.is_splice_eligible(), cfg!(target_os = "linux"));
+        if !cfg!(target_os = "linux") {
+            return;
+        }
 
         let hook = MockSpliceHook {
             called: AtomicBool::new(false),

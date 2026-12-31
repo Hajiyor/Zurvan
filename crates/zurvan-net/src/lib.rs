@@ -153,8 +153,8 @@ mod tests {
         let connect = backend.connect_tcp(tcp_addr, TcpDialerOptions::default());
         let ((mut srv, _), mut cli) = tokio::try_join!(accept, connect).unwrap();
 
-        assert!(srv.is_splice_eligible());
-        assert!(cli.is_splice_eligible());
+        assert_eq!(srv.is_splice_eligible(), cfg!(target_os = "linux"));
+        assert_eq!(cli.is_splice_eligible(), cfg!(target_os = "linux"));
 
         cli.write_all(b"hello-backend").await.unwrap();
         let mut tcp_buf = [0_u8; 13];

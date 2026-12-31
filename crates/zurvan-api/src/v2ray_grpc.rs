@@ -129,25 +129,38 @@ fn parse_pb_query_stats(req: &[u8]) -> (String, bool) {
             (1, 2) => {
                 if let Some(len) = read_pb_varint(req, &mut pos) {
                     let len = len as usize;
-                    if pos + len <= req.len() {
-                        pattern = String::from_utf8_lossy(&req[pos..pos + len]).into_owned();
-                        pos += len;
+                    if let Some(end) = pos.checked_add(len)
+                        && end <= req.len()
+                    {
+                        pattern = String::from_utf8_lossy(&req[pos..end]).into_owned();
+                        pos = end;
                     } else {
                         break;
                     }
+                } else {
+                    break;
                 }
             }
             (2, 0) => {
                 if let Some(v) = read_pb_varint(req, &mut pos) {
                     reset = v != 0;
+                } else {
+                    break;
                 }
             }
             (_, 0) => {
-                let _ = read_pb_varint(req, &mut pos);
+                if read_pb_varint(req, &mut pos).is_none() {
+                    break;
+                }
             }
             (_, 2) => {
-                if let Some(len) = read_pb_varint(req, &mut pos) {
-                    pos = pos.saturating_add(len as usize);
+                if let Some(len) = read_pb_varint(req, &mut pos)
+                    && let Some(end) = pos.checked_add(len as usize)
+                    && end <= req.len()
+                {
+                    pos = end;
+                } else {
+                    break;
                 }
             }
             _ => break,
@@ -160,29 +173,35 @@ fn skip_pb_field(buf: &[u8], pos: &mut usize, wire: u64) -> bool {
     match wire {
         0 => read_pb_varint(buf, pos).is_some(),
         1 => {
-            if *pos + 8 <= buf.len() {
-                *pos += 8;
+            if let Some(end) = pos.checked_add(8)
+                && end <= buf.len()
+            {
+                *pos = end;
                 true
             } else {
                 false
             }
         }
         2 => {
-            if let Some(len) = read_pb_varint(buf, pos) {
-                let len = len as usize;
-                if *pos + len <= buf.len() {
-                    *pos += len;
-                    true
-                } else {
-                    false
-                }
+            if let Some(len) = read_pb_varint(buf, pos)
+                && let Some(end) = pos.checked_add(len as usize)
+                && end <= buf.len()
+            {
+                *pos = end;
+                true
             } else {
                 false
             }
         }
-        5 if *pos + 4 <= buf.len() => {
-            *pos += 4;
-            true
+        5 => {
+            if let Some(end) = pos.checked_add(4)
+                && end <= buf.len()
+            {
+                *pos = end;
+                true
+            } else {
+                false
+            }
         }
         _ => false,
     }
@@ -862,16 +881,29 @@ impl V2RayGrpcServer {
 
     pub async fn serve(self, cancel: CancellationToken) {
         info!(addr = %self.local_addr, "V2Ray gRPC API listening");
+        let sem = Arc::new(tokio::sync::Semaphore::new(64));
         loop {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,
                 res = self.listener.accept() => {
                     let Ok((stream, _)) = res else { break; };
+                    let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let disp = Arc::clone(&self.dispatcher);
                     let conn_cancel = cancel.child_token();
                     tokio::spawn(async move {
-                        let Ok(mut conn) = h2::server::handshake(stream).await else { return; };
+                        let _permit = permit;
+                        let Ok(Ok(mut conn)) = tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            h2::server::handshake(stream),
+                        )
+                        .await
+                        else {
+                            return;
+                        };
                         loop {
                             let next_req = tokio::select! {
                                 biased;
@@ -886,8 +918,9 @@ impl V2RayGrpcServer {
                                 .and_then(|v| v.to_str().ok())
                                 .map(|s| {
                                     let trimmed = s.trim();
-                                    if trimmed.len() >= 7
-                                        && trimmed[..7].eq_ignore_ascii_case("bearer ")
+                                    if trimmed
+                                        .get(..7)
+                                        .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
                                     {
                                         trimmed[7..].trim()
                                     } else {
@@ -1023,7 +1056,17 @@ impl SsmApiHandler {
                 (200, out)
             }
             ("GET", "/servers/v1/users") => {
-                let users = self.control_plane.list_users();
+                let users: Vec<serde_json::Value> = self
+                    .control_plane
+                    .list_users()
+                    .into_iter()
+                    .map(|u| {
+                        serde_json::json!({
+                            "id": u.id,
+                            "inbound_tag": u.inbound_tag,
+                        })
+                    })
+                    .collect();
                 let out = serde_json::to_vec(&serde_json::json!({ "users": users }))
                     .unwrap_or_else(|_| b"{}".to_vec());
                 (200, out)
@@ -1099,18 +1142,25 @@ impl SsmApiServer {
 
     pub async fn serve(self, cancel: CancellationToken) {
         info!(addr = %self.local_addr, "SSM API listening");
+        let sem = Arc::new(tokio::sync::Semaphore::new(64));
         loop {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,
                 res = self.listener.accept() => {
                     let Ok((mut stream, _)) = res else { break; };
+                    let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let h = Arc::clone(&self.handler);
                     tokio::spawn(async move {
+                        let _permit = permit;
+                        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
                         let mut buf = Vec::with_capacity(4096);
                         let mut chunk = [0_u8; 4096];
                         let header_end = loop {
-                            let Ok(n) = stream.read(&mut chunk).await else { return; };
+                            let Ok(Ok(n)) = tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await else { return; };
                             if n == 0 {
                                 break None;
                             }
@@ -1142,7 +1192,7 @@ impl SsmApiServer {
                         }
                         let total_needed = sep + 4 + content_length;
                         while buf.len() < total_needed {
-                            let Ok(n) = stream.read(&mut chunk).await else { return; };
+                            let Ok(Ok(n)) = tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await else { return; };
                             if n == 0 {
                                 break;
                             }
@@ -1154,8 +1204,9 @@ impl SsmApiServer {
                                 return None;
                             }
                             let trimmed = v.trim();
-                            if trimmed.len() >= 7
-                                && trimmed[..7].eq_ignore_ascii_case("bearer ")
+                            if trimmed
+                                .get(..7)
+                                .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
                             {
                                 Some(trimmed[7..].trim())
                             } else {

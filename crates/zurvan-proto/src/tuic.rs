@@ -311,7 +311,14 @@ pub struct TuicOutboundConfig {
     pub connect_timeout: std::time::Duration,
 }
 
-type TuicReassemblySlot = (u8, Address, std::collections::BTreeMap<u8, Bytes>);
+type TuicReassemblySlot = (
+    u8,
+    Address,
+    std::collections::BTreeMap<u8, Bytes>,
+    std::time::Instant,
+);
+
+const TUIC_REASSEMBLY_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug)]
 pub struct TuicUdpReassembler {
@@ -328,22 +335,37 @@ impl TuicUdpReassembler {
     }
 
     pub fn push(&self, pkt: TuicPacket) -> Option<(u16, Address, Bytes)> {
-        if pkt.frag_total <= 1 {
-            return Some((pkt.assoc_id, pkt.address, pkt.payload));
-        }
-        let key = (pkt.assoc_id, pkt.pkt_id);
-        if !self.in_flight.contains_key(&key) && self.in_flight.len() >= self.max_in_flight {
+        if pkt.frag_total == 0 || pkt.frag_id >= pkt.frag_total {
             return None;
         }
+        if pkt.frag_total == 1 {
+            return Some((pkt.assoc_id, pkt.address, pkt.payload));
+        }
+        let now = std::time::Instant::now();
+        let key = (pkt.assoc_id, pkt.pkt_id);
+        if !self.in_flight.contains_key(&key) && self.in_flight.len() >= self.max_in_flight {
+            self.in_flight
+                .retain(|_, slot| now.saturating_duration_since(slot.3) < TUIC_REASSEMBLY_TTL);
+            if self.in_flight.len() >= self.max_in_flight {
+                return None;
+            }
+        }
         let complete = {
-            let mut entry = self
-                .in_flight
-                .entry(key)
-                .or_insert_with(|| (pkt.frag_total, pkt.address.clone(), std::collections::BTreeMap::new()));
+            let mut entry = self.in_flight.entry(key).or_insert_with(|| {
+                (
+                    pkt.frag_total,
+                    pkt.address.clone(),
+                    std::collections::BTreeMap::new(),
+                    now,
+                )
+            });
+            if entry.0 != pkt.frag_total {
+                return None;
+            }
             entry.2.insert(pkt.frag_id, pkt.payload);
             entry.2.len() == usize::from(entry.0)
         };
-        if complete && let Some((_, (_, addr, parts))) = self.in_flight.remove(&key) {
+        if complete && let Some((_, (_, addr, parts, _))) = self.in_flight.remove(&key) {
             let total: usize = parts.values().map(Bytes::len).sum();
             let mut combined = BytesMut::with_capacity(total);
             for part in parts.into_values() {

@@ -187,11 +187,6 @@ impl Ss2022Codec {
     ) -> Result<(Address, Vec<u8>)> {
         let mut salt = vec![0_u8; self.cipher.key_len()];
         reader.read_exact(&mut salt).await?;
-        if !self.replay_filter.check_and_insert(&salt) {
-            return Err(ZurvanError::Protocol(
-                "replayed Shadowsocks 2022 TCP salt rejected".to_owned(),
-            ));
-        }
 
         let subkey = derive_session_subkey(self.cipher, &self.psk, &salt);
         let aead = AeadCipher::new(self.cipher.aead(), &subkey)?;
@@ -212,6 +207,11 @@ impl Ss2022Codec {
         if unix_now_secs().abs_diff(ts) > SS2022_MAX_TIMESTAMP_DIFF_SECS {
             return Err(ZurvanError::Protocol(
                 "SS-2022 TCP timestamp outside +/-30s window".to_owned(),
+            ));
+        }
+        if !self.replay_filter.check_and_insert(&salt) {
+            return Err(ZurvanError::Protocol(
+                "replayed Shadowsocks 2022 TCP salt rejected".to_owned(),
             ));
         }
         let var_len = usize::from(u16::from_be_bytes([fixed[9], fixed[10]]));
@@ -283,11 +283,6 @@ impl Ss2022Codec {
         if self.cipher != Ss2022Cipher::ChaCha20Poly1305 {
             aes_ecb_decrypt_block(self.cipher, &self.psk, &mut header)?;
         }
-        if !self.replay_filter.check_and_insert(&header) {
-            return Err(ZurvanError::Protocol(
-                "replayed Shadowsocks 2022 UDP packet rejected".to_owned(),
-            ));
-        }
 
         let session_id = u64::from_be_bytes(
             header[0..8]
@@ -310,6 +305,11 @@ impl Ss2022Codec {
         aead.decrypt_in_place(&nonce, &[], &mut body)?;
         if body.len() < 11 || body[0] != TYPE_CLIENT {
             return Err(ZurvanError::Protocol("invalid SS-2022 UDP body".to_owned()));
+        }
+        if !self.replay_filter.check_and_insert(&header) {
+            return Err(ZurvanError::Protocol(
+                "replayed Shadowsocks 2022 UDP packet rejected".to_owned(),
+            ));
         }
         let ts = u64::from_be_bytes(
             body[1..9]

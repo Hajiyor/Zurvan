@@ -311,6 +311,7 @@ impl UtlsClient {
         let provider = pq_crypto_provider();
 
         while !got_server_finished {
+            const MAX_HS_BUF_BYTES: usize = 256 * 1024;
             while let Some((msg_type, raw_msg)) = pop_handshake_message(&mut hs_buf) {
                 match msg_type {
                     HS_ENCRYPTED_EXTENSIONS => {
@@ -391,7 +392,14 @@ impl UtlsClient {
             if !got_server_finished {
                 let (ctype, plain) = read_encrypted_record(&mut stream, &mut srv_hs_rec).await?;
                 match ctype {
-                    TLS_RECORD_HANDSHAKE => hs_buf.extend_from_slice(&plain),
+                    TLS_RECORD_HANDSHAKE => {
+                        if hs_buf.len().saturating_add(plain.len()) > MAX_HS_BUF_BYTES {
+                            return Err(ZurvanError::Protocol(
+                                "TLS handshake buffer exceeds limit".into(),
+                            ));
+                        }
+                        hs_buf.extend_from_slice(&plain);
+                    }
                     TLS_RECORD_ALERT => {
                         let desc = plain.get(1).copied().unwrap_or(0);
                         return Err(ZurvanError::Protocol(format!(
@@ -762,18 +770,20 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsClientStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        while !this.control_write_buf.is_empty() {
-            match Pin::new(&mut this.inner).poll_write(cx, &this.control_write_buf) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "write zero on UtlsClientStream control record",
-                    )));
-                }
-                Poll::Ready(Ok(n)) => {
-                    let _ = this.control_write_buf.split_to(n);
+        if this.wire_write_buf.is_empty() {
+            while !this.control_write_buf.is_empty() {
+                match Pin::new(&mut this.inner).poll_write(cx, &this.control_write_buf) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "write zero on UtlsClientStream control record",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        let _ = this.control_write_buf.split_to(n);
+                    }
                 }
             }
         }
@@ -819,21 +829,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsClientStream<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        while !this.control_write_buf.is_empty() {
-            match Pin::new(&mut this.inner).poll_write(cx, &this.control_write_buf) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "write zero flushing UtlsClientStream control record",
-                    )));
-                }
-                Poll::Ready(Ok(n)) => {
-                    let _ = this.control_write_buf.split_to(n);
-                }
-            }
-        }
         while !this.wire_write_buf.is_empty() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.wire_write_buf) {
                 Poll::Pending => return Poll::Pending,
@@ -846,6 +841,21 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsClientStream<S> {
                 }
                 Poll::Ready(Ok(n)) => {
                     let _ = this.wire_write_buf.split_to(n);
+                }
+            }
+        }
+        while !this.control_write_buf.is_empty() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.control_write_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero flushing UtlsClientStream control record",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    let _ = this.control_write_buf.split_to(n);
                 }
             }
         }
@@ -1267,7 +1277,7 @@ fn parse_new_session_ticket(
         psk,
         age_add,
         received_at: Instant::now(),
-        lifetime: Duration::from_secs(u64::from(lifetime_secs)),
+        lifetime: Duration::from_secs(u64::from(lifetime_secs).min(604_800)),
     })
 }
 
@@ -1301,7 +1311,10 @@ async fn read_plain_handshake_msg<S: AsyncRead + Unpin>(
     stream: &mut S,
     expected_type: u8,
 ) -> Result<Vec<u8>> {
+    const MAX_HS_ACC: usize = 256 * 1024;
+    const MAX_CCS: usize = 4;
     let mut acc = BytesMut::new();
+    let mut ccs_count = 0_usize;
     loop {
         if let Some((mtype, msg)) = pop_handshake_message(&mut acc) {
             if mtype != expected_type {
@@ -1314,11 +1327,24 @@ async fn read_plain_handshake_msg<S: AsyncRead + Unpin>(
         let mut hdr = [0_u8; 5];
         stream.read_exact(&mut hdr).await?;
         let rlen = usize::from(u16::from_be_bytes([hdr[3], hdr[4]]));
+        if rlen > MAX_TLS_PLAINTEXT + 256 {
+            return Err(ZurvanError::Protocol("oversized plain TLS record".into()));
+        }
         let mut body = vec![0_u8; rlen];
         stream.read_exact(&mut body).await?;
         match hdr[0] {
-            TLS_RECORD_HANDSHAKE => acc.extend_from_slice(&body),
-            TLS_RECORD_CHANGE_CIPHER_SPEC => {}
+            TLS_RECORD_HANDSHAKE => {
+                if acc.len().saturating_add(body.len()) > MAX_HS_ACC {
+                    return Err(ZurvanError::Protocol("TLS handshake message too large".into()));
+                }
+                acc.extend_from_slice(&body);
+            }
+            TLS_RECORD_CHANGE_CIPHER_SPEC => {
+                ccs_count += 1;
+                if ccs_count > MAX_CCS {
+                    return Err(ZurvanError::Protocol("too many ChangeCipherSpec records".into()));
+                }
+            }
             TLS_RECORD_ALERT => {
                 return Err(ZurvanError::Protocol(format!(
                     "TLS server alert before ServerHello: {body:?}"
@@ -1337,14 +1363,24 @@ async fn read_encrypted_record<S: AsyncRead + Unpin>(
     stream: &mut S,
     cipher: &mut Tls13RecordCipher,
 ) -> Result<(u8, Vec<u8>)> {
+    const MAX_CCS: usize = 4;
+    let mut ccs_count = 0_usize;
     loop {
         let mut hdr = [0_u8; 5];
         stream.read_exact(&mut hdr).await?;
         let rlen = usize::from(u16::from_be_bytes([hdr[3], hdr[4]]));
+        if rlen > MAX_TLS_PLAINTEXT + 256 {
+            return Err(ZurvanError::Protocol("oversized encrypted TLS record".into()));
+        }
         let mut body = vec![0_u8; rlen];
         stream.read_exact(&mut body).await?;
         match hdr[0] {
-            TLS_RECORD_CHANGE_CIPHER_SPEC => {}
+            TLS_RECORD_CHANGE_CIPHER_SPEC => {
+                ccs_count += 1;
+                if ccs_count > MAX_CCS {
+                    return Err(ZurvanError::Protocol("too many ChangeCipherSpec records".into()));
+                }
+            }
             TLS_RECORD_APP_DATA => return cipher.decrypt_record(hdr, &body),
             TLS_RECORD_ALERT => return Ok((TLS_RECORD_ALERT, body)),
             other => {

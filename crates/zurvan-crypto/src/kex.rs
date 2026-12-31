@@ -46,6 +46,14 @@ impl X25519Keypair {
         let shared = self.secret.diffie_hellman(&peer);
         SecretKey::new(shared.to_bytes())
     }
+
+    pub fn diffie_hellman_checked(&self, peer_public: &[u8; 32]) -> Option<SecretKey<32>> {
+        let peer = X25519Public::from(*peer_public);
+        let shared = self.secret.diffie_hellman(&peer);
+        shared
+            .was_contributory()
+            .then(|| SecretKey::new(shared.to_bytes()))
+    }
 }
 
 pub struct MlKem768Keypair {

@@ -44,6 +44,12 @@ impl ReplayFilter {
         if guard.previous.contains_key(&key) {
             return false;
         }
+        if guard.current.contains_key(&key) {
+            return false;
+        }
+        if guard.current.len() >= self.max_entries_per_gen {
+            return false;
+        }
         guard.current.insert(key, ()).is_none()
     }
 
@@ -58,15 +64,15 @@ impl ReplayFilter {
     }
 
     fn maybe_rotate(&self) {
-        let should_rotate = self.state.read().is_ok_and(|g| {
-            g.rotated_at.elapsed() >= self.window || g.current.len() >= self.max_entries_per_gen
-        });
+        let should_rotate = self
+            .state
+            .read()
+            .is_ok_and(|g| g.rotated_at.elapsed() >= self.window);
         if !should_rotate {
             return;
         }
         if let Ok(mut guard) = self.state.write()
-            && (guard.rotated_at.elapsed() >= self.window
-                || guard.current.len() >= self.max_entries_per_gen)
+            && guard.rotated_at.elapsed() >= self.window
         {
             let fresh = DashMap::new();
             let old_current = std::mem::replace(&mut guard.current, fresh);

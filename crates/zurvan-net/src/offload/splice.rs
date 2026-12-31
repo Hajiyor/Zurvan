@@ -255,10 +255,25 @@ mod linux_impl {
         eager_pipe: bool,
         cancel: &CancellationToken,
     ) -> Result<u64> {
+        struct CounterFlushGuard<'a> {
+            counters: &'a TrafficCounters,
+            is_up: bool,
+            pending: u64,
+        }
+        impl Drop for CounterFlushGuard<'_> {
+            fn drop(&mut self) {
+                flush_counter(self.counters, self.is_up, &mut self.pending);
+            }
+        }
+
         let src_fd = src.as_raw_fd();
         let dst_fd = dst.as_raw_fd();
         let mut total = 0_u64;
-        let mut pending_counter = 0_u64;
+        let mut pending_guard = CounterFlushGuard {
+            counters,
+            is_up,
+            pending: 0,
+        };
         let mut in_pipe = 0_usize;
         let mut pipe: Option<PipePair> = if eager_pipe {
             Some(PipePair::acquire(pipe_cap)?)
@@ -283,13 +298,13 @@ mod linux_impl {
                     Ok(written) => {
                         in_pipe -= written;
                         total = total.saturating_add(written as u64);
-                        pending_counter = pending_counter.saturating_add(written as u64);
-                        if pending_counter >= COUNTER_FLUSH_BYTES {
-                            flush_counter(counters, is_up, &mut pending_counter);
+                        pending_guard.pending = pending_guard.pending.saturating_add(written as u64);
+                        if pending_guard.pending >= COUNTER_FLUSH_BYTES {
+                            flush_counter(counters, is_up, &mut pending_guard.pending);
                         }
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                        flush_counter(counters, is_up, &mut pending_counter);
+                        flush_counter(counters, is_up, &mut pending_guard.pending);
                         tokio::select! {
                             biased;
                             () = cancel.cancelled() => break 'relay Err(ZurvanError::Cancelled),
@@ -303,7 +318,7 @@ mod linux_impl {
             }
 
             if pipe.is_none() {
-                flush_counter(counters, is_up, &mut pending_counter);
+                flush_counter(counters, is_up, &mut pending_guard.pending);
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => break 'relay Err(ZurvanError::Cancelled),
@@ -329,7 +344,7 @@ mod linux_impl {
                     in_pipe = read_n;
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    flush_counter(counters, is_up, &mut pending_counter);
+                    flush_counter(counters, is_up, &mut pending_guard.pending);
                     tokio::select! {
                         biased;
                         () = cancel.cancelled() => break 'relay Err(ZurvanError::Cancelled),
@@ -342,7 +357,7 @@ mod linux_impl {
             }
         };
 
-        flush_counter(counters, is_up, &mut pending_counter);
+        drop(pending_guard);
         if let Some(p) = pipe
             && in_pipe == 0
         {

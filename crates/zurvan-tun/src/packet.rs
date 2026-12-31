@@ -376,8 +376,10 @@ pub fn build_tcp_packet_with_options(
 ) -> Result<BytesMut> {
     let padded_opts = (options.len() + 3) & !3;
     let header_len = 20 + padded_opts;
-    let data_offset = u8::try_from(header_len / 4)
-        .map_err(|_| ZurvanError::Protocol("TCP options too large".into()))?;
+    if header_len > 60 {
+        return Err(ZurvanError::Protocol("TCP options too large (max 40 bytes)".into()));
+    }
+    let data_offset = (header_len / 4) as u8;
     let tcp_len = header_len + payload.len();
     let mut tcp = BytesMut::with_capacity(tcp_len);
     tcp.put_u16(src.port());

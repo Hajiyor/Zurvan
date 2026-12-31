@@ -158,10 +158,9 @@ impl ControlPlane {
         let Some(got) = presented else {
             return false;
         };
-        if expected.len() != got.len() {
-            return false;
-        }
-        bool::from(expected.as_bytes().ct_eq(got.as_bytes()))
+        let expected_digest = blake3::hash(expected.as_bytes());
+        let got_digest = blake3::hash(got.as_bytes());
+        bool::from(expected_digest.as_bytes().ct_eq(got_digest.as_bytes()))
     }
 
     pub fn register_selector(&self, selector: Arc<SelectorOutbound>) {
@@ -433,7 +432,12 @@ impl ControlPlane {
             .engine
             .as_ref()
             .ok_or_else(|| ZurvanError::Other("no engine attached to control plane".into()))?;
+        let new_secret = config
+            .api
+            .as_ref()
+            .and_then(|a| a.secret.as_ref().map(|s| s.expose().to_owned()));
         let diff = engine.reload(config).await?;
+        self.update_auth_token(new_secret);
         self.sync_selectors_from_list(engine.selectors());
         let generation = engine.snapshot().generation;
         info!(

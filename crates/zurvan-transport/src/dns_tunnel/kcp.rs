@@ -152,11 +152,19 @@ impl KcpCore {
     }
 
     fn can_enqueue(&self) -> bool {
-        self.snd_queue.len().saturating_add(256) < self.cfg.max_queue_packets
+        self.snd_queue.len() < self.cfg.max_queue_packets.max(1)
     }
 
     fn enqueue_send(&mut self, data: &[u8]) -> Result<(), io::Error> {
         let mss = self.mss();
+        let chunks = data.len().div_ceil(mss);
+        let max_hard = self.cfg.max_queue_packets.max(1).saturating_mul(2);
+        if self.snd_queue.len().saturating_add(chunks) > max_hard {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "KCP send queue full",
+            ));
+        }
         for chunk in data.chunks(mss) {
             self.snd_queue.push_back(Bytes::copy_from_slice(chunk));
         }

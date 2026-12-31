@@ -364,7 +364,10 @@ impl NoiseNkInitiator {
     pub fn write_message_1(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
         let e_pub = *self.e.public_bytes();
         self.symmetric.mix_hash(&e_pub);
-        let es = self.e.diffie_hellman(&self.rs);
+        let es = self
+            .e
+            .diffie_hellman_checked(&self.rs)
+            .ok_or_else(|| ZurvanError::Protocol("noise NK low-order remote static key".into()))?;
         self.symmetric.mix_key(es.as_bytes());
         let enc_payload = self.symmetric.encrypt_and_hash(payload)?;
         let mut msg = Vec::with_capacity(32 + enc_payload.len());
@@ -380,7 +383,10 @@ impl NoiseNkInitiator {
         let mut re = [0_u8; 32];
         re.copy_from_slice(&message[..32]);
         self.symmetric.mix_hash(&re);
-        let ee = self.e.diffie_hellman(&re);
+        let ee = self
+            .e
+            .diffie_hellman_checked(&re)
+            .ok_or_else(|| ZurvanError::Protocol("noise NK low-order remote ephemeral key".into()))?;
         self.symmetric.mix_key(ee.as_bytes());
         let payload = self.symmetric.decrypt_and_hash(&message[32..])?;
         let (send, recv) = self.symmetric.split();
@@ -417,10 +423,16 @@ impl NoiseIkInitiator {
     pub fn write_message_1(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
         let e_pub = *self.e.public_bytes();
         self.symmetric.mix_hash(&e_pub);
-        let es = self.e.diffie_hellman(&self.rs);
+        let es = self
+            .e
+            .diffie_hellman_checked(&self.rs)
+            .ok_or_else(|| ZurvanError::Protocol("noise IK low-order remote static key".into()))?;
         self.symmetric.mix_key(es.as_bytes());
         let enc_s = self.symmetric.encrypt_and_hash(self.s.public_bytes())?;
-        let ss = self.s.diffie_hellman(&self.rs);
+        let ss = self
+            .s
+            .diffie_hellman_checked(&self.rs)
+            .ok_or_else(|| ZurvanError::Protocol("noise IK low-order remote static key".into()))?;
         self.symmetric.mix_key(ss.as_bytes());
         let enc_payload = self.symmetric.encrypt_and_hash(payload)?;
         let mut msg = Vec::with_capacity(32 + enc_s.len() + enc_payload.len());
@@ -437,9 +449,15 @@ impl NoiseIkInitiator {
         let mut re = [0_u8; 32];
         re.copy_from_slice(&message[..32]);
         self.symmetric.mix_hash(&re);
-        let ee = self.e.diffie_hellman(&re);
+        let ee = self
+            .e
+            .diffie_hellman_checked(&re)
+            .ok_or_else(|| ZurvanError::Protocol("noise IK low-order remote ephemeral key".into()))?;
         self.symmetric.mix_key(ee.as_bytes());
-        let se = self.s.diffie_hellman(&re);
+        let se = self
+            .s
+            .diffie_hellman_checked(&re)
+            .ok_or_else(|| ZurvanError::Protocol("noise IK low-order remote ephemeral key".into()))?;
         self.symmetric.mix_key(se.as_bytes());
         let payload = self.symmetric.decrypt_and_hash(&message[32..])?;
         let (send, recv) = self.symmetric.split();
@@ -478,7 +496,10 @@ impl NoiseNkResponder {
         let mut re = [0_u8; 32];
         re.copy_from_slice(&message[..32]);
         self.symmetric.mix_hash(&re);
-        let es = self.s.diffie_hellman(&re);
+        let es = self
+            .s
+            .diffie_hellman_checked(&re)
+            .ok_or_else(|| ZurvanError::Protocol("noise NK low-order remote ephemeral key".into()))?;
         self.symmetric.mix_key(es.as_bytes());
         self.re = Some(re);
         self.symmetric.decrypt_and_hash(&message[32..])
@@ -491,7 +512,9 @@ impl NoiseNkResponder {
         let e = X25519Keypair::generate();
         let e_pub = *e.public_bytes();
         self.symmetric.mix_hash(&e_pub);
-        let ee = e.diffie_hellman(&re);
+        let ee = e
+            .diffie_hellman_checked(&re)
+            .ok_or_else(|| ZurvanError::Protocol("noise NK low-order remote ephemeral key".into()))?;
         self.symmetric.mix_key(ee.as_bytes());
         let enc_payload = self.symmetric.encrypt_and_hash(payload)?;
         let mut msg = Vec::with_capacity(32 + enc_payload.len());

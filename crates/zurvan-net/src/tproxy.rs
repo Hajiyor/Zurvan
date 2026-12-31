@@ -554,7 +554,7 @@ pub async fn recv_tproxy_udp(
                 return Err(std::io::Error::last_os_error());
             }
 
-            let src_addr = sockaddr_storage_to_std(&src_storage)
+            let src_addr = sockaddr_storage_to_std(&src_storage, msg.msg_namelen as usize)
                 .ok_or_else(|| std::io::Error::other("unsupported source sockaddr family"))?;
 
             let mut orig_dst = local_fallback;
@@ -563,20 +563,30 @@ pub async fn recv_tproxy_udp(
             while !cmsg.is_null() {
                 let hdr = unsafe { &*cmsg };
                 if hdr.cmsg_level == libc::SOL_IP && hdr.cmsg_type == libc::IP_ORIGDSTADDR {
-                    let data = unsafe { libc::CMSG_DATA(cmsg) }.cast::<libc::sockaddr_in>();
-                    let sin = unsafe { std::ptr::read_unaligned(data) };
-                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                    let port = u16::from_be(sin.sin_port);
-                    orig_dst = SocketAddr::new(IpAddr::V4(ip), port);
-                    break;
+                    let min_len = unsafe {
+                        libc::CMSG_LEN(std::mem::size_of::<libc::sockaddr_in>() as u32) as usize
+                    };
+                    if hdr.cmsg_len >= min_len {
+                        let data = unsafe { libc::CMSG_DATA(cmsg) }.cast::<libc::sockaddr_in>();
+                        let sin = unsafe { std::ptr::read_unaligned(data) };
+                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                        let port = u16::from_be(sin.sin_port);
+                        orig_dst = SocketAddr::new(IpAddr::V4(ip), port);
+                        break;
+                    }
                 }
                 if hdr.cmsg_level == libc::SOL_IPV6 && hdr.cmsg_type == libc::IPV6_ORIGDSTADDR {
-                    let data = unsafe { libc::CMSG_DATA(cmsg) }.cast::<libc::sockaddr_in6>();
-                    let sin6 = unsafe { std::ptr::read_unaligned(data) };
-                    let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-                    let port = u16::from_be(sin6.sin6_port);
-                    orig_dst = SocketAddr::new(IpAddr::V6(ip), port);
-                    break;
+                    let min_len = unsafe {
+                        libc::CMSG_LEN(std::mem::size_of::<libc::sockaddr_in6>() as u32) as usize
+                    };
+                    if hdr.cmsg_len >= min_len {
+                        let data = unsafe { libc::CMSG_DATA(cmsg) }.cast::<libc::sockaddr_in6>();
+                        let sin6 = unsafe { std::ptr::read_unaligned(data) };
+                        let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                        let port = u16::from_be(sin6.sin6_port);
+                        orig_dst = SocketAddr::new(IpAddr::V6(ip), port);
+                        break;
+                    }
                 }
                 cmsg = unsafe { libc::CMSG_NXTHDR(&raw const msg, cmsg) };
             }
@@ -589,9 +599,15 @@ pub async fn recv_tproxy_udp(
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-fn sockaddr_storage_to_std(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
+fn sockaddr_storage_to_std(storage: &libc::sockaddr_storage, namelen: usize) -> Option<SocketAddr> {
+    if namelen < std::mem::size_of::<libc::sa_family_t>() {
+        return None;
+    }
     match i32::from(storage.ss_family) {
         libc::AF_INET => {
+            if namelen < std::mem::size_of::<libc::sockaddr_in>() {
+                return None;
+            }
             let sin = unsafe {
                 std::ptr::read_unaligned(std::ptr::from_ref(storage).cast::<libc::sockaddr_in>())
             };
@@ -600,6 +616,9 @@ fn sockaddr_storage_to_std(storage: &libc::sockaddr_storage) -> Option<SocketAdd
             Some(SocketAddr::new(IpAddr::V4(ip), port))
         }
         libc::AF_INET6 => {
+            if namelen < std::mem::size_of::<libc::sockaddr_in6>() {
+                return None;
+            }
             let sin6 = unsafe {
                 std::ptr::read_unaligned(std::ptr::from_ref(storage).cast::<libc::sockaddr_in6>())
             };

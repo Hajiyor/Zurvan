@@ -351,8 +351,13 @@ impl DnsEngine {
 
         let ordered = order_addresses(&all_ips, self.strategy);
         if ordered.is_empty() {
-            if !disable_cache {
+            if !disable_cache && last_err.is_none() {
                 self.cache.insert_negative(cache_key).await;
+            }
+            if last_err.is_some()
+                && let Some(err) = last_err
+            {
+                return Err(err);
             }
             let detail = if saw_nxdomain { "NXDOMAIN" } else { "NODATA" };
             return Err(ZurvanError::InvalidAddress(format!(
@@ -392,14 +397,42 @@ impl DnsEngine {
 
         let mut any_answer = false;
         let mut domain_exists = false;
+        let mut saw_error = false;
         for q in query.queries() {
             resp.add_query(q.clone());
             let qtype = q.query_type();
             if !matches!(qtype, RecordType::A | RecordType::AAAA | RecordType::ANY) {
+                domain_exists = true;
                 continue;
             }
             let domain = q.name().to_utf8();
             let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+
+            if let Some(static_ips) = self.hosts.lookup(&normalized) {
+                domain_exists = true;
+                for &ip in static_ips {
+                    match (qtype, ip) {
+                        (RecordType::A | RecordType::ANY, IpAddr::V4(v4)) => {
+                            resp.add_answer(Record::from_rdata(
+                                q.name().clone(),
+                                60,
+                                RData::A(A(v4)),
+                            ));
+                            any_answer = true;
+                        }
+                        (RecordType::AAAA | RecordType::ANY, IpAddr::V6(v6)) => {
+                            resp.add_answer(Record::from_rdata(
+                                q.name().clone(),
+                                60,
+                                RData::AAAA(AAAA(v6)),
+                            ));
+                            any_answer = true;
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
 
             if let Some(pool) = &self.fakeip {
                 match qtype {
@@ -440,32 +473,6 @@ impl DnsEngine {
                 }
             }
 
-            if let Some(static_ips) = self.hosts.lookup(&normalized) {
-                domain_exists = true;
-                for &ip in static_ips {
-                    match (qtype, ip) {
-                        (RecordType::A | RecordType::ANY, IpAddr::V4(v4)) => {
-                            resp.add_answer(Record::from_rdata(
-                                q.name().clone(),
-                                60,
-                                RData::A(A(v4)),
-                            ));
-                            any_answer = true;
-                        }
-                        (RecordType::AAAA | RecordType::ANY, IpAddr::V6(v6)) => {
-                            resp.add_answer(Record::from_rdata(
-                                q.name().clone(),
-                                60,
-                                RData::AAAA(AAAA(v6)),
-                            ));
-                            any_answer = true;
-                        }
-                        _ => {}
-                    }
-                }
-                continue;
-            }
-
             let rtypes: &[RecordType] = match qtype {
                 RecordType::A => &[RecordType::A],
                 RecordType::AAAA => &[RecordType::AAAA],
@@ -479,38 +486,47 @@ impl DnsEngine {
                 let Ok(sub_query) = build_query(&normalized, rtype, self.ecs) else {
                     continue;
                 };
-                if let Ok(sub_resp) = upstream.exchange(&sub_query).await {
-                    let (ips, ttl, nxdomain) = extract_ips_and_ttl(&sub_resp);
-                    if !nxdomain {
-                        domain_exists = true;
-                    }
-                    let ttl_secs = u32::try_from(ttl.as_secs()).unwrap_or(60).max(1);
-                    for ip in ips {
-                        match (qtype, ip) {
-                            (RecordType::A | RecordType::ANY, IpAddr::V4(v4)) => {
-                                resp.add_answer(Record::from_rdata(
-                                    q.name().clone(),
-                                    ttl_secs,
-                                    RData::A(A(v4)),
-                                ));
-                                any_answer = true;
-                            }
-                            (RecordType::AAAA | RecordType::ANY, IpAddr::V6(v6)) => {
-                                resp.add_answer(Record::from_rdata(
-                                    q.name().clone(),
-                                    ttl_secs,
-                                    RData::AAAA(AAAA(v6)),
-                                ));
-                                any_answer = true;
-                            }
-                            _ => {}
+                match upstream.exchange(&sub_query).await {
+                    Ok(sub_resp) => {
+                        let (ips, ttl, nxdomain) = extract_ips_and_ttl(&sub_resp);
+                        if !nxdomain {
+                            domain_exists = true;
                         }
+                        let ttl_secs = u32::try_from(ttl.as_secs()).unwrap_or(60).max(1);
+                        for ip in ips {
+                            match (qtype, ip) {
+                                (RecordType::A | RecordType::ANY, IpAddr::V4(v4)) => {
+                                    resp.add_answer(Record::from_rdata(
+                                        q.name().clone(),
+                                        ttl_secs,
+                                        RData::A(A(v4)),
+                                    ));
+                                    any_answer = true;
+                                }
+                                (RecordType::AAAA | RecordType::ANY, IpAddr::V6(v6)) => {
+                                    resp.add_answer(Record::from_rdata(
+                                        q.name().clone(),
+                                        ttl_secs,
+                                        RData::AAAA(AAAA(v6)),
+                                    ));
+                                    any_answer = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        saw_error = true;
                     }
                 }
             }
         }
         if !any_answer && !domain_exists {
-            resp.set_response_code(ResponseCode::NXDomain);
+            if saw_error {
+                resp.set_response_code(ResponseCode::ServFail);
+            } else {
+                resp.set_response_code(ResponseCode::NXDomain);
+            }
         }
         resp.to_bytes()
             .map_err(|err| ZurvanError::Protocol(format!("DNS response encode failed: {err}")))

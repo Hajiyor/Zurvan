@@ -298,13 +298,6 @@ impl SessionHandler for LiveSessionHandler {
                 wifi_ssid: ssid.as_deref(),
                 wifi_bssid: bssid.as_deref(),
             };
-            if let Host::Domain(dom) = &meta.destination.host
-                && let Some(portal) = snap.reverse_portals.get(dom)
-            {
-                let _ = portal.push_bridge_stream(inbound_stream).await;
-                return Ok(());
-            }
-
             let decision = snap.router.route(&ctx);
             match decision.action {
                 RouteActionKind::Reject => {
@@ -330,6 +323,13 @@ impl SessionHandler for LiveSessionHandler {
                         meta.source, meta.destination, meta.inbound_tag, decision.outbound
                     );
                 }
+            }
+
+            if let Host::Domain(dom) = &meta.destination.host
+                && let Some(portal) = snap.reverse_portals.get(dom)
+            {
+                let _ = portal.push_bridge_stream(inbound_stream).await;
+                return Ok(());
             }
 
             let conn_cancel =
@@ -601,6 +601,7 @@ pub struct ZurvanEngine {
     tracker: Arc<ConnectionTracker>,
     active_listeners: Mutex<BTreeMap<ListenerSpec, ActiveListener>>,
     listener_hashes: Mutex<BTreeMap<String, [u8; 32]>>,
+    reload_lock: tokio::sync::Mutex<()>,
     live_users: Arc<dashmap::DashMap<String, LiveInboundUsers>>,
     user_stats: Arc<dashmap::DashMap<String, (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>>,
     inbound_stats: Arc<dashmap::DashMap<String, (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>>,
@@ -737,6 +738,7 @@ impl ZurvanEngine {
             tracker,
             active_listeners: Mutex::new(active_map),
             listener_hashes: Mutex::new(initial_hashes),
+            reload_lock: tokio::sync::Mutex::new(()),
             live_users,
             user_stats,
             inbound_stats,
@@ -960,6 +962,7 @@ impl ZurvanEngine {
 
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl, clippy::too_many_lines)]
     pub async fn reload(&self, new_config: Config) -> Result<ListenerDiff> {
+        let _reload_guard = self.reload_lock.lock().await;
         validate_config(&new_config).map_err(|e| ZurvanError::Other(e.to_string()))?;
 
         let old_snap = self.snapshot.load_full();
@@ -1017,15 +1020,22 @@ impl ZurvanEngine {
             configure_tun_egress_bypass(needs_bypass);
             for spec in &diff.added {
                 if let Some(inbound_cfg) = new_config.inbounds.iter().find(|i| i.tag == spec.tag) {
-                    let active = spawn_live_inbound(
+                    match spawn_live_inbound(
                         inbound_cfg,
                         spec,
                         &upstream_ips,
                         Arc::clone(&handler),
                         &self.live_users,
                         &self.root_cancel.token(),
-                    )?;
-                    newly_bound.push((spec.clone(), active));
+                    ) {
+                        Ok(active) => newly_bound.push((spec.clone(), active)),
+                        Err(err) => {
+                            for (_, a) in newly_bound {
+                                a.cancel.cancel();
+                            }
+                            return Err(err);
+                        }
+                    }
                 }
             }
             for spec in &modified_specs {
@@ -1040,20 +1050,30 @@ impl ZurvanEngine {
                 }
                 self.live_users.remove(&spec.tag);
                 if let Some(inbound_cfg) = new_config.inbounds.iter().find(|i| i.tag == spec.tag) {
-                    let active = spawn_live_inbound(
+                    match spawn_live_inbound(
                         inbound_cfg,
                         spec,
                         &upstream_ips,
                         Arc::clone(&handler),
                         &self.live_users,
                         &self.root_cancel.token(),
-                    )?;
-                    restarted_bound.push((spec.clone(), active));
+                    ) {
+                        Ok(active) => restarted_bound.push((spec.clone(), active)),
+                        Err(err) => {
+                            for (_, a) in newly_bound {
+                                a.cancel.cancel();
+                            }
+                            for (_, a) in restarted_bound {
+                                a.cancel.cancel();
+                            }
+                            return Err(err);
+                        }
+                    }
                 }
             }
         }
 
-        let fakeip = build_fakeip_from_config(&new_config).or_else(|| old_snap.fakeip.clone());
+        let fakeip = build_fakeip_from_config(&new_config);
         let dns_engine = build_dns_engine_from_config(
             &new_config,
             fakeip.clone(),
@@ -2001,7 +2021,8 @@ fn build_inbound_hashes(cfg: &Config) -> BTreeMap<String, [u8; 32]> {
     cfg.inbounds
         .iter()
         .map(|ib| {
-            let hash = blake3::hash(format!("{ib:?}").as_bytes());
+            let bytes = serde_json::to_vec(ib).unwrap_or_else(|_| format!("{ib:?}").into_bytes());
+            let hash = blake3::hash(&bytes);
             (ib.tag.clone(), *hash.as_bytes())
         })
         .collect()
@@ -2627,6 +2648,7 @@ fn build_outbounds_full_with_statuses(
                         .map(|s| s.expose().to_owned()),
                     host_key: host_key.clone(),
                     host_key_algorithms: host_key_algorithms.clone(),
+                    insecure_ignore_host_key: false,
                     client_version: client_version
                         .clone()
                         .unwrap_or_else(|| "SSH-2.0-Zurvan_0.1.1".to_owned()),
@@ -3363,7 +3385,7 @@ fn build_finalmask_steps(
                 password,
                 ascii_bias,
             } => {
-                let pw = password.as_deref().unwrap_or("zurvan");
+                let pw = password.as_ref().map_or("zurvan", |s| s.expose());
                 out.push(zurvan_transport::TcpFinalmaskStep::Sudoku(
                     zurvan_transport::SudokuMask::new(pw, *ascii_bias),
                 ));
@@ -4043,6 +4065,13 @@ fn build_dns_engine_from_config(
                 }
             }
         } else if let Some(rest) = addr_str.strip_prefix("quic://") {
+            if srv.detour.is_some() {
+                warn!(
+                    tag = %srv.tag,
+                    "DoQ (quic://) DNS upstream does not support proxy detour; skipping to prevent DNS leak"
+                );
+                continue;
+            }
             let (host, port) = parse_host_port_default(rest, 853);
             let Some(sock) = resolve_socket_addr(&host, port) else {
                 warn!(tag = %srv.tag, host = %host, port, "failed to resolve DoQ upstream address; skipping");

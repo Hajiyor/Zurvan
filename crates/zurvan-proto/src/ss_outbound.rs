@@ -40,6 +40,10 @@ impl SsSaltReplayFilter {
         }
     }
 
+    fn contains(&self, salt: &[u8]) -> bool {
+        self.seen.contains(salt)
+    }
+
     fn check_and_insert(&mut self, salt: &[u8]) -> bool {
         if self.seen.contains(salt) {
             return false;
@@ -666,8 +670,8 @@ impl<S: ProxyStream> ShadowsocksTcpStream<S> {
         let salt_len = method.key_len();
         let mut client_salt = vec![0_u8; salt_len];
         stream.read_exact(&mut client_salt).await?;
-        if let Ok(mut filter) = global_salt_replay_filter().lock()
-            && !filter.check_and_insert(&client_salt)
+        if let Ok(filter) = global_salt_replay_filter().lock()
+            && filter.contains(&client_salt)
         {
             return Err(ZurvanError::Protocol(
                 "Shadowsocks salt replay detected".to_owned(),
@@ -795,6 +799,13 @@ impl<S: ProxyStream> ShadowsocksTcpStream<S> {
             }
             (uname, key, read_aead, write_aead, addr)
         };
+        if let Ok(mut filter) = global_salt_replay_filter().lock()
+            && !filter.check_and_insert(&client_salt)
+        {
+            return Err(ZurvanError::Protocol(
+                "Shadowsocks salt replay detected".to_owned(),
+            ));
+        }
 
         let pending_resp_2022_salt = if method.is_2022() {
             Some(resp_salt)
