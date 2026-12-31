@@ -306,7 +306,10 @@ impl SshOutbound {
         let client_id = if self.config.client_version.starts_with("SSH-2.0-") {
             SshId::Standard(Cow::Owned(self.config.client_version.clone()))
         } else {
-            SshId::Standard(Cow::Owned(format!("SSH-2.0-{}", self.config.client_version)))
+            SshId::Standard(Cow::Owned(format!(
+                "SSH-2.0-{}",
+                self.config.client_version
+            )))
         };
         russh::client::Config {
             client_id,
@@ -327,11 +330,9 @@ impl SshOutbound {
             };
             tokio::time::timeout(self.config.connect_timeout, dialer.dial_tcp(&addr))
                 .await
-                .map_err(|_| {
-                    ZurvanError::Timeout {
-                        operation: "ssh_detour_dial",
-                        duration: self.config.connect_timeout,
-                    }
+                .map_err(|_| ZurvanError::Timeout {
+                    operation: "ssh_detour_dial",
+                    duration: self.config.connect_timeout,
                 })?
         } else {
             let tcp = connect_tcp_host(
@@ -457,11 +458,9 @@ impl SshOutbound {
             russh::client::connect_stream(client_cfg, stream, handler),
         )
         .await
-        .map_err(|_| {
-            ZurvanError::Timeout {
-                operation: "ssh_handshake",
-                duration: self.config.connect_timeout,
-            }
+        .map_err(|_| ZurvanError::Timeout {
+            operation: "ssh_handshake",
+            duration: self.config.connect_timeout,
         })?
         .map_err(|e| ZurvanError::Protocol(format!("SSH handshake failed: {e}")))?;
 
@@ -470,11 +469,9 @@ impl SshOutbound {
             self.authenticate_session(&mut handle),
         )
         .await
-        .map_err(|_| {
-            ZurvanError::Timeout {
-                operation: "ssh_authentication",
-                duration: self.config.connect_timeout,
-            }
+        .map_err(|_| ZurvanError::Timeout {
+            operation: "ssh_authentication",
+            duration: self.config.connect_timeout,
         })??;
 
         Ok(Arc::new(handle))
@@ -518,11 +515,9 @@ impl SshOutbound {
             handle.channel_open_direct_tcpip(dest_host, dest_port, orig_ip, orig_port),
         )
         .await
-        .map_err(|_| {
-            ZurvanError::Timeout {
-                operation: "ssh_direct_tcpip_open",
-                duration: self.config.connect_timeout,
-            }
+        .map_err(|_| ZurvanError::Timeout {
+            operation: "ssh_direct_tcpip_open",
+            duration: self.config.connect_timeout,
         })?
         .map_err(|e| ZurvanError::Protocol(format!("SSH direct-tcpip open failed: {e}")))?;
 
@@ -570,9 +565,12 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use russh::keys::{PrivateKey, ssh_key};
-    use russh::server::{Auth, ChannelOpenHandle, Handler as ServerHandler, Msg as ServerMsg, Session as ServerSession};
     use russh::Channel;
+    use russh::keys::{PrivateKey, ssh_key};
+    use russh::server::{
+        Auth, ChannelOpenHandle, Handler as ServerHandler, Msg as ServerMsg,
+        Session as ServerSession,
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -612,7 +610,8 @@ mod tests {
             &mut self,
             user: &str,
             password: &str,
-        ) -> impl std::future::Future<Output = std::result::Result<Auth, Self::Error>> + Send {
+        ) -> impl std::future::Future<Output = std::result::Result<Auth, Self::Error>> + Send
+        {
             let ok = user == self.expected_user
                 && self
                     .expected_password
@@ -631,7 +630,8 @@ mod tests {
             &mut self,
             user: &str,
             key: russh::server::VerifiedPublicKey<'_>,
-        ) -> impl std::future::Future<Output = std::result::Result<Auth, Self::Error>> + Send {
+        ) -> impl std::future::Future<Output = std::result::Result<Auth, Self::Error>> + Send
+        {
             let ok = user == self.expected_user
                 && self
                     .allowed_pubkey
@@ -655,7 +655,8 @@ mod tests {
             _originator_port: u32,
             reply: ChannelOpenHandle,
             _session: &mut ServerSession,
-        ) -> impl std::future::Future<Output = std::result::Result<(), Self::Error>> + Send {
+        ) -> impl std::future::Future<Output = std::result::Result<(), Self::Error>> + Send
+        {
             let target = format!("{host_to_connect}:{port_to_connect}");
             async move {
                 if let Ok(mut upstream) = TcpStream::connect(&target).await {
@@ -839,7 +840,12 @@ mod tests {
             host_key: vec![wrong_key.public_key().to_openssh().unwrap()],
             ..SshOutboundConfig::default()
         });
-        assert!(bad_pin_outbound.dial_tcp(&make_meta(echo_addr)).await.is_err());
+        assert!(
+            bad_pin_outbound
+                .dial_tcp(&make_meta(echo_addr))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

@@ -52,9 +52,7 @@ fn is_non_routable_tun_dest(ip: IpAddr, broadcast_v4: Option<Ipv4Addr>) -> bool 
                 || broadcast_v4.is_some_and(|b| v4 == b)
         }
         IpAddr::V6(v6) => {
-            v6.is_multicast()
-                || v6.is_unspecified()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+            v6.is_multicast() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
         }
     }
 }
@@ -70,9 +68,7 @@ fn compute_advertised_window(avail_bytes: usize, use_wscale: bool) -> u16 {
 
 fn rto_for_retry(base_rto: Duration, retries: u8) -> Duration {
     let shift = retries.min(6);
-    base_rto
-        .saturating_mul(1_u32 << shift)
-        .min(MAX_TCP_RTO)
+    base_rto.saturating_mul(1_u32 << shift).min(MAX_TCP_RTO)
 }
 
 #[inline]
@@ -382,9 +378,9 @@ impl AsyncWrite for TunTcpStream {
             if !self.peer_rst.load(Ordering::Acquire) {
                 let has_unacked = self.unacked.lock().is_ok_and(|q| !q.is_empty());
                 if has_unacked {
-                    let deadline = self
-                        .shutdown_deadline
-                        .get_or_insert_with(|| Box::pin(tokio::time::sleep(SHUTDOWN_DRAIN_TIMEOUT)));
+                    let deadline = self.shutdown_deadline.get_or_insert_with(|| {
+                        Box::pin(tokio::time::sleep(SHUTDOWN_DRAIN_TIMEOUT))
+                    });
                     if deadline.as_mut().poll(cx).is_pending() {
                         if let Ok(mut w) = self.write_waker.lock() {
                             *w = Some(cx.waker().clone());
@@ -570,13 +566,13 @@ impl TunNetStack {
                 let win = flow
                     .to_app_tx
                     .as_ref()
-                    .map_or(65_535_u32, |tx| (tx.capacity() * usize::from(flow.negotiated_mss)) as u32)
+                    .map_or(65_535_u32, |tx| {
+                        (tx.capacity() * usize::from(flow.negotiated_mss)) as u32
+                    })
                     .max(65_535);
                 seg.seq.wrapping_sub(expected) <= win
             });
-            if rst_valid
-                && let Some((_, flow)) = self.tcp_flows.remove(&key)
-            {
+            if rst_valid && let Some((_, flow)) = self.tcp_flows.remove(&key) {
                 flow.peer_rst.store(true, Ordering::Release);
                 if let Ok(mut w) = flow.write_waker.lock()
                     && let Some(waker) = w.take()
@@ -768,7 +764,8 @@ impl TunNetStack {
                                 }
                             }
                         }
-                        if seg.payload.is_empty() && !q.is_empty() && seg.ack == entry.last_peer_ack {
+                        if seg.payload.is_empty() && !q.is_empty() && seg.ack == entry.last_peer_ack
+                        {
                             entry.dup_ack_count = entry.dup_ack_count.saturating_add(1);
                             if entry.dup_ack_count == 3
                                 && let Some(oldest) = q.iter_mut().find(|s| !s.sacked)
@@ -804,8 +801,13 @@ impl TunNetStack {
                         match tx.try_send(Bytes::copy_from_slice(seg.payload)) {
                             Ok(()) => {
                                 expected = expected.wrapping_add(seg.payload.len() as u32);
-                                while let Some((&ooo_seq, _)) = entry.ooo_segments.iter().find(|&(&s, _)| seq_le(s, expected)) {
-                                    let Some(mut next_chunk) = entry.ooo_segments.remove(&ooo_seq) else {
+                                while let Some((&ooo_seq, _)) = entry
+                                    .ooo_segments
+                                    .iter()
+                                    .find(|&(&s, _)| seq_le(s, expected))
+                                {
+                                    let Some(mut next_chunk) = entry.ooo_segments.remove(&ooo_seq)
+                                    else {
                                         break;
                                     };
                                     let overlap = expected.wrapping_sub(ooo_seq) as usize;
@@ -816,10 +818,8 @@ impl TunNetStack {
                                         next_chunk = next_chunk.slice(overlap..);
                                     }
                                     let chunk_len = next_chunk.len() as u32;
-                                    let send_res = entry
-                                        .to_app_tx
-                                        .as_ref()
-                                        .map(|t| t.try_send(next_chunk));
+                                    let send_res =
+                                        entry.to_app_tx.as_ref().map(|t| t.try_send(next_chunk));
                                     match send_res {
                                         Some(Ok(())) => {
                                             expected = expected.wrapping_add(chunk_len);
@@ -1091,9 +1091,15 @@ impl TunNetStack {
                 {
                     waker.wake();
                 }
-                if let Ok(rst) =
-                    build_tcp_packet(key.dst, key.src, seq, ack, tcp_flags::RST | tcp_flags::ACK, 0, &[])
-                {
+                if let Ok(rst) = build_tcp_packet(
+                    key.dst,
+                    key.src,
+                    seq,
+                    ack,
+                    tcp_flags::RST | tcp_flags::ACK,
+                    0,
+                    &[],
+                ) {
                     let _ = self.egress_tx.try_send(rst.freeze());
                 }
             }

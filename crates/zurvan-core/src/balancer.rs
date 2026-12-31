@@ -79,10 +79,9 @@ impl BalancerGroup {
                 let idx = (nanos.wrapping_mul(31).wrapping_add(step)) % alive.len();
                 Some(alive[idx].tag.clone())
             }
-            BalancerStrategy::LeastPing => alive
-                .iter()
-                .min_by_key(|n| n.rtt)
-                .map(|n| n.tag.clone()),
+            BalancerStrategy::LeastPing => {
+                alive.iter().min_by_key(|n| n.rtt).map(|n| n.tag.clone())
+            }
             BalancerStrategy::LeastLoad => {
                 let mut scored: Vec<(&NodeHealth, f64)> = alive
                     .iter()

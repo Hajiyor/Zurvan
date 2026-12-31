@@ -178,7 +178,9 @@ pub fn decode_masque_capsule(buf: &[u8]) -> Result<(MasqueCapsule, usize)> {
         .map_err(|_| ZurvanError::Protocol("MASQUE capsule length overflow".into()))?;
     let start = n1 + n2;
     if buf.len() < start + len {
-        return Err(ZurvanError::Protocol("truncated MASQUE capsule body".into()));
+        return Err(ZurvanError::Protocol(
+            "truncated MASQUE capsule body".into(),
+        ));
     }
     let body = &buf[start..start + len];
     let capsule = match kind {
@@ -281,7 +283,11 @@ pub fn decode_masque_capsule(buf: &[u8]) -> Result<(MasqueCapsule, usize)> {
     Ok((capsule, start + len))
 }
 
-pub fn encode_http3_ip_datagram(quarter_stream_id: u64, context_id: u64, ip_pkt: &[u8]) -> Result<Bytes> {
+pub fn encode_http3_ip_datagram(
+    quarter_stream_id: u64,
+    context_id: u64,
+    ip_pkt: &[u8],
+) -> Result<Bytes> {
     let mut out = BytesMut::with_capacity(16 + ip_pkt.len());
     encode_quic_varint(quarter_stream_id, &mut out)?;
     encode_quic_varint(context_id, &mut out)?;

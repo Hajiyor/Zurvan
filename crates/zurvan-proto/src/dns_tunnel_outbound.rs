@@ -57,11 +57,15 @@ pub async fn verify_dns_tunnel_auth<R: tokio::io::AsyncRead + Unpin>(
     let mut hdr = [0_u8; 6];
     stream.read_exact(&mut hdr).await?;
     if hdr[..4] != DNS_TUNNEL_AUTH_MAGIC {
-        return Err(ZurvanError::Protocol("DNS tunnel missing auth preamble".into()));
+        return Err(ZurvanError::Protocol(
+            "DNS tunnel missing auth preamble".into(),
+        ));
     }
     let len = usize::from(u16::from_be_bytes([hdr[4], hdr[5]]));
     if len == 0 || len > 512 {
-        return Err(ZurvanError::Protocol("DNS tunnel invalid auth token length".into()));
+        return Err(ZurvanError::Protocol(
+            "DNS tunnel invalid auth token length".into(),
+        ));
     }
     let mut tok_bytes = vec![0_u8; len];
     stream.read_exact(&mut tok_bytes).await?;
@@ -365,12 +369,8 @@ impl DnsTunnelInbound {
             || Address::from_domain(self.cfg.domain.clone(), 443),
             Address::from_socket_addr,
         );
-        let mut meta = SessionMeta::new(
-            Network::Tcp,
-            self.cfg.bind_addr,
-            dest,
-            self.cfg.tag.clone(),
-        );
+        let mut meta =
+            SessionMeta::new(Network::Tcp, self.cfg.bind_addr, dest, self.cfg.tag.clone());
         meta.sniffed_protocol = Some("dns-tunnel".to_owned());
         meta
     }

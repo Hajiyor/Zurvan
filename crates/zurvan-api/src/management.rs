@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use dashmap::DashMap;
@@ -164,8 +164,10 @@ impl ControlPlane {
     }
 
     pub fn register_selector(&self, selector: Arc<SelectorOutbound>) {
-        self.selectors
-            .insert(zurvan_common::Outbound::tag(selector.as_ref()).to_owned(), selector);
+        self.selectors.insert(
+            zurvan_common::Outbound::tag(selector.as_ref()).to_owned(),
+            selector,
+        );
     }
 
     pub fn sync_selectors_from_list(&self, selectors: Vec<(String, Arc<SelectorOutbound>)>) {

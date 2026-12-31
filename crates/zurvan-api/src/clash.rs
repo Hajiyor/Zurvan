@@ -541,7 +541,10 @@ async fn handle_connection(
 }
 
 fn is_supported_ws_path(path: &str) -> bool {
-    matches!(path, "/ws/traffic" | "/traffic" | "/ws/connections" | "/connections")
+    matches!(
+        path,
+        "/ws/traffic" | "/traffic" | "/ws/connections" | "/connections"
+    )
 }
 
 fn extract_auth_header(headers: &str) -> Option<&str> {

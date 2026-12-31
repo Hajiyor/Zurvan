@@ -154,8 +154,10 @@ struct LiveSessionHandler {
     snapshot: Arc<ArcSwap<CoreSnapshot>>,
     tracker: Arc<ConnectionTracker>,
     root_cancel: RootCancellation,
-    user_stats: Arc<dashmap::DashMap<String, (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>>,
-    inbound_stats: Arc<dashmap::DashMap<String, (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>>,
+    user_stats:
+        Arc<dashmap::DashMap<String, (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>>,
+    inbound_stats:
+        Arc<dashmap::DashMap<String, (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>>,
 }
 
 impl LiveSessionHandler {
@@ -603,8 +605,10 @@ pub struct ZurvanEngine {
     listener_hashes: Mutex<BTreeMap<String, [u8; 32]>>,
     reload_lock: tokio::sync::Mutex<()>,
     live_users: Arc<dashmap::DashMap<String, LiveInboundUsers>>,
-    user_stats: Arc<dashmap::DashMap<String, (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>>,
-    inbound_stats: Arc<dashmap::DashMap<String, (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>>,
+    user_stats:
+        Arc<dashmap::DashMap<String, (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>>,
+    inbound_stats:
+        Arc<dashmap::DashMap<String, (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>>,
     bind_sockets: bool,
 }
 
@@ -621,7 +625,11 @@ impl std::fmt::Debug for ZurvanEngine {
 }
 
 impl ZurvanEngine {
-    #[allow(clippy::unused_async, clippy::unused_async_trait_impl, clippy::too_many_lines)]
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        clippy::too_many_lines
+    )]
     pub async fn start(
         config: Config,
         tracker: Arc<ConnectionTracker>,
@@ -662,8 +670,12 @@ impl ZurvanEngine {
             None
         };
         let fakeip = build_fakeip_from_config(&config);
-        let dns_engine =
-            build_dns_engine_from_config(&config, fakeip.clone(), &outbounds, ts_dns_resolver);
+        let dns_engine = build_dns_engine_from_config(
+            &config,
+            fakeip.clone(),
+            &outbounds,
+            ts_dns_resolver.as_ref(),
+        );
         let inbound_sniff = build_inbound_sniff_map(&config);
         let has_process_rules = config_has_process_rules(&config);
         let has_wifi_rules = config_has_wifi_rules(&config);
@@ -960,7 +972,11 @@ impl ZurvanEngine {
             .unwrap_or_default()
     }
 
-    #[allow(clippy::unused_async, clippy::unused_async_trait_impl, clippy::too_many_lines)]
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        clippy::too_many_lines
+    )]
     pub async fn reload(&self, new_config: Config) -> Result<ListenerDiff> {
         let _reload_guard = self.reload_lock.lock().await;
         validate_config(&new_config).map_err(|e| ZurvanError::Other(e.to_string()))?;
@@ -1078,7 +1094,7 @@ impl ZurvanEngine {
             &new_config,
             fakeip.clone(),
             &new_outbounds,
-            ts_dns_resolver,
+            ts_dns_resolver.as_ref(),
         );
         let inbound_sniff = build_inbound_sniff_map(&new_config);
         let has_process_rules = config_has_process_rules(&new_config);
@@ -1443,13 +1459,7 @@ fn spawn_live_inbound(
                     peer_keys.push(arr);
                 }
             }
-            let mut wg_in = WireGuardInbound::new(
-                tag.clone(),
-                bind_addr,
-                peer_keys,
-                None,
-                handler,
-            );
+            let mut wg_in = WireGuardInbound::new(tag.clone(), bind_addr, peer_keys, None, handler);
             if let Ok(raw_pk) =
                 base64::engine::general_purpose::STANDARD.decode(private_key.expose().trim())
                 && let Ok(pk_arr) = <[u8; 32]>::try_from(raw_pk)
@@ -1523,7 +1533,10 @@ fn spawn_live_inbound(
             let tls_srv = build_tls_server_opt(tls.as_ref())?;
             let ib = AnyTlsInbound::new(tag.clone(), bind_addr, &[], tls_srv, handler)
                 .with_named_users(&named);
-            live_users.insert(tag.clone(), LiveInboundUsers::NamedSecret(ib.users_handle()));
+            live_users.insert(
+                tag.clone(),
+                LiveInboundUsers::NamedSecret(ib.users_handle()),
+            );
             Arc::new(ib)
         }
         InboundSettings::Hysteria2 {
@@ -1552,7 +1565,10 @@ fn spawn_live_inbound(
             let ib = Hysteria2Inbound::new(tag.clone(), bind_addr, resolver, *up_mbps, handler)
                 .with_obfs_password(obfs_pw)
                 .with_named_users(&named);
-            live_users.insert(tag.clone(), LiveInboundUsers::NamedSecret(ib.users_handle()));
+            live_users.insert(
+                tag.clone(),
+                LiveInboundUsers::NamedSecret(ib.users_handle()),
+            );
             Arc::new(ib)
         }
         InboundSettings::Tuic { users, tls, .. } => {
@@ -1682,9 +1698,7 @@ fn spawn_live_inbound(
                     .clone()
                     .unwrap_or_else(|| zurvan_proto::DEFAULT_CONTROL_URL.to_owned()),
                 auth_key: auth_key.as_ref().map(|k| k.expose().to_owned()),
-                hostname: hostname
-                    .clone()
-                    .unwrap_or_else(|| "zurvan-exit".to_owned()),
+                hostname: hostname.clone().unwrap_or_else(|| "zurvan-exit".to_owned()),
                 state_dir: state_dir.clone(),
                 ephemeral: *ephemeral,
                 advertise_exit_node: *advertise_exit_node,
@@ -1792,7 +1806,10 @@ fn spawn_live_inbound(
                 },
                 handler,
             );
-            live_users.insert(tag.clone(), LiveInboundUsers::NamedSecret(ib.users_handle()));
+            live_users.insert(
+                tag.clone(),
+                LiveInboundUsers::NamedSecret(ib.users_handle()),
+            );
             Arc::new(ib)
         }
         InboundSettings::ShadowTls {
@@ -1816,7 +1833,10 @@ fn spawn_live_inbound(
                 },
                 handler,
             );
-            live_users.insert(tag.clone(), LiveInboundUsers::NamedSecret(ib.users_handle()));
+            live_users.insert(
+                tag.clone(),
+                LiveInboundUsers::NamedSecret(ib.users_handle()),
+            );
             Arc::new(ib)
         }
         InboundSettings::Hysteria1 {
@@ -1841,7 +1861,10 @@ fn spawn_live_inbound(
                 },
                 handler,
             );
-            live_users.insert(tag.clone(), LiveInboundUsers::NamedSecret(ib.users_handle()));
+            live_users.insert(
+                tag.clone(),
+                LiveInboundUsers::NamedSecret(ib.users_handle()),
+            );
             Arc::new(ib)
         }
         InboundSettings::Mieru {
@@ -1859,7 +1882,10 @@ fn spawn_live_inbound(
                 },
                 handler,
             );
-            live_users.insert(tag.clone(), LiveInboundUsers::NamedSecret(ib.users_handle()));
+            live_users.insert(
+                tag.clone(),
+                LiveInboundUsers::NamedSecret(ib.users_handle()),
+            );
             Arc::new(ib)
         }
     };
@@ -2103,8 +2129,10 @@ async fn sync_tailscale_outbounds(
         } else {
             let bg_ts = Arc::clone(ts_ob);
             let bg_resolver = ts_dns_resolver.cloned();
-            let bg_list: Vec<(Arc<zurvan_proto::TailscaleOutbound>, bool)> =
-                ts_outbounds.iter().map(|(o, b)| (Arc::clone(o), *b)).collect();
+            let bg_list: Vec<(Arc<zurvan_proto::TailscaleOutbound>, bool)> = ts_outbounds
+                .iter()
+                .map(|(o, b)| (Arc::clone(o), *b))
+                .collect();
             let bg_cfg = cfg.clone();
             tokio::spawn(async move {
                 if let Err(err) = bg_ts.sync_now().await {
@@ -2249,10 +2277,7 @@ fn build_outbounds_full_with_statuses(
                         host: None,
                     },
                     Some(TransportConfig::Xhttp {
-                        path,
-                        host,
-                        mode,
-                        ..
+                        path, host, mode, ..
                     }) => VlessTransport::Xhttp {
                         path: path.clone().unwrap_or_else(|| "/".to_owned()),
                         host: host.clone(),
@@ -2330,10 +2355,7 @@ fn build_outbounds_full_with_statuses(
                         host: None,
                     },
                     Some(TransportConfig::Xhttp {
-                        path,
-                        host,
-                        mode,
-                        ..
+                        path, host, mode, ..
                     }) => VlessTransport::Xhttp {
                         path: path.clone().unwrap_or_else(|| "/".to_owned()),
                         host: host.clone(),
@@ -2536,10 +2558,7 @@ fn build_outbounds_full_with_statuses(
                         host: None,
                     },
                     Some(TransportConfig::Xhttp {
-                        path,
-                        host,
-                        mode,
-                        ..
+                        path, host, mode, ..
                     }) => VlessTransport::Xhttp {
                         path: path.clone().unwrap_or_else(|| "/".to_owned()),
                         host: host.clone(),
@@ -2795,8 +2814,8 @@ fn build_outbounds_full_with_statuses(
                     && effective_state_dir
                         .as_ref()
                         .is_none_or(|d| !d.join("zurvan-tailscale-state.json").exists());
-                let mut ts_ob = zurvan_proto::TailscaleOutbound::new(
-                    zurvan_proto::TailscaleOutboundConfig {
+                let mut ts_ob =
+                    zurvan_proto::TailscaleOutbound::new(zurvan_proto::TailscaleOutboundConfig {
                         tag: ob.tag.clone(),
                         control_url: effective_control_url,
                         auth_key: auth_key.as_ref().map(|k| k.expose().to_owned()),
@@ -2811,8 +2830,7 @@ fn build_outbounds_full_with_statuses(
                         udp_timeout: Duration::from_secs(udp_timeout_secs.unwrap_or(60)),
                         derp_url: derp_url.clone(),
                         derp_only: *derp_only,
-                    },
-                )?;
+                    })?;
                 if let Some(detour_tag) = &ob.detour {
                     let dialer: Arc<dyn zurvan_common::Dialer> = Arc::new(OutboundDnsDialer {
                         outbounds: Arc::clone(&mgr),
@@ -3096,7 +3114,8 @@ fn build_outbounds_full_with_statuses(
                         tuic = tuic.with_insecure(true);
                     }
                     if !t.alpn.is_empty() {
-                        tuic = tuic.with_alpn(t.alpn.iter().map(|a| a.as_bytes().to_vec()).collect());
+                        tuic =
+                            tuic.with_alpn(t.alpn.iter().map(|a| a.as_bytes().to_vec()).collect());
                     }
                 }
                 Arc::new(tuic)
@@ -3143,68 +3162,66 @@ fn build_outbounds_full_with_statuses(
             OutboundSettings::LoadBalance {
                 outbounds,
                 strategy,
-            } => {
-                match strategy.as_deref() {
-                    Some("leastLoad" | "least-load" | "least_load") => {
-                        let bal = Arc::new(crate::BalancerGroup::new(
-                            ob.tag.clone(),
-                            crate::BalancerStrategy::LeastLoad,
-                            None,
-                        ));
-                        let group = Arc::new(BalancerOutbound {
-                            tag: ob.tag.clone(),
-                            members: outbounds.clone(),
-                            balancer: bal,
-                            mgr: Arc::clone(&mgr),
-                            observatory_statuses: Arc::clone(&obs_statuses),
-                        });
-                        mgr.register_shared(group, ob.detour.clone());
-                    }
-                    Some("leastPing" | "least-ping" | "least_ping") => {
-                        let bal = Arc::new(crate::BalancerGroup::new(
-                            ob.tag.clone(),
-                            crate::BalancerStrategy::LeastPing,
-                            None,
-                        ));
-                        let group = Arc::new(BalancerOutbound {
-                            tag: ob.tag.clone(),
-                            members: outbounds.clone(),
-                            balancer: bal,
-                            mgr: Arc::clone(&mgr),
-                            observatory_statuses: Arc::clone(&obs_statuses),
-                        });
-                        mgr.register_shared(group, ob.detour.clone());
-                    }
-                    Some("random") => {
-                        let bal = Arc::new(crate::BalancerGroup::new(
-                            ob.tag.clone(),
-                            crate::BalancerStrategy::Random,
-                            None,
-                        ));
-                        let group = Arc::new(BalancerOutbound {
-                            tag: ob.tag.clone(),
-                            members: outbounds.clone(),
-                            balancer: bal,
-                            mgr: Arc::clone(&mgr),
-                            observatory_statuses: Arc::clone(&obs_statuses),
-                        });
-                        mgr.register_shared(group, ob.detour.clone());
-                    }
-                    other => {
-                        let strat = match other {
-                            Some("round-robin" | "round_robin") => LoadBalanceStrategy::RoundRobin,
-                            _ => LoadBalanceStrategy::ConsistentHash,
-                        };
-                        let group = Arc::new(LoadBalanceOutbound::new(
-                            ob.tag.clone(),
-                            outbounds.clone(),
-                            strat,
-                            Arc::clone(&mgr),
-                        ));
-                        mgr.register_shared(group, ob.detour.clone());
-                    }
+            } => match strategy.as_deref() {
+                Some("leastLoad" | "least-load" | "least_load") => {
+                    let bal = Arc::new(crate::BalancerGroup::new(
+                        ob.tag.clone(),
+                        crate::BalancerStrategy::LeastLoad,
+                        None,
+                    ));
+                    let group = Arc::new(BalancerOutbound {
+                        tag: ob.tag.clone(),
+                        members: outbounds.clone(),
+                        balancer: bal,
+                        mgr: Arc::clone(&mgr),
+                        observatory_statuses: Arc::clone(&obs_statuses),
+                    });
+                    mgr.register_shared(group, ob.detour.clone());
                 }
-            }
+                Some("leastPing" | "least-ping" | "least_ping") => {
+                    let bal = Arc::new(crate::BalancerGroup::new(
+                        ob.tag.clone(),
+                        crate::BalancerStrategy::LeastPing,
+                        None,
+                    ));
+                    let group = Arc::new(BalancerOutbound {
+                        tag: ob.tag.clone(),
+                        members: outbounds.clone(),
+                        balancer: bal,
+                        mgr: Arc::clone(&mgr),
+                        observatory_statuses: Arc::clone(&obs_statuses),
+                    });
+                    mgr.register_shared(group, ob.detour.clone());
+                }
+                Some("random") => {
+                    let bal = Arc::new(crate::BalancerGroup::new(
+                        ob.tag.clone(),
+                        crate::BalancerStrategy::Random,
+                        None,
+                    ));
+                    let group = Arc::new(BalancerOutbound {
+                        tag: ob.tag.clone(),
+                        members: outbounds.clone(),
+                        balancer: bal,
+                        mgr: Arc::clone(&mgr),
+                        observatory_statuses: Arc::clone(&obs_statuses),
+                    });
+                    mgr.register_shared(group, ob.detour.clone());
+                }
+                other => {
+                    let strat = match other {
+                        Some("round-robin" | "round_robin") => LoadBalanceStrategy::RoundRobin,
+                        _ => LoadBalanceStrategy::ConsistentHash,
+                    };
+                    let group = Arc::new(LoadBalanceOutbound::new(
+                        ob.tag.clone(),
+                        outbounds.clone(),
+                        strat,
+                        Arc::clone(&mgr),
+                    ));
+                    mgr.register_shared(group, ob.detour.clone());
+                }
+            },
             _ => {}
         }
     }
@@ -3471,14 +3488,15 @@ fn compile_rule_spec(
         .iter()
         .filter_map(|raw| {
             let trimmed = raw.trim();
-            let parsed = if let Some((a, b)) = trimmed.split_once('-').or_else(|| trimmed.split_once(':')) {
-                match (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
-                    (Ok(lo), Ok(hi)) => Some((lo.min(hi), lo.max(hi))),
-                    _ => None,
-                }
-            } else {
-                trimmed.parse::<u16>().ok().map(|p| (p, p))
-            };
+            let parsed =
+                if let Some((a, b)) = trimmed.split_once('-').or_else(|| trimmed.split_once(':')) {
+                    match (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
+                        (Ok(lo), Ok(hi)) => Some((lo.min(hi), lo.max(hi))),
+                        _ => None,
+                    }
+                } else {
+                    trimmed.parse::<u16>().ok().map(|p| (p, p))
+                };
             if parsed.is_none() {
                 warn!(port_range = %trimmed, "ignoring invalid port_range in routing rule");
             }
@@ -3862,7 +3880,7 @@ fn build_dns_engine_from_config(
     cfg: &Config,
     fakeip: Option<Arc<FakeIpPool>>,
     outbounds: &Arc<OutboundManager>,
-    ts_dns_resolver: Option<zurvan_dns::TailscaleDnsResolver>,
+    ts_dns_resolver: Option<&zurvan_dns::TailscaleDnsResolver>,
 ) -> Option<Arc<DnsEngine>> {
     let has_tun = cfg
         .inbounds
@@ -3987,17 +4005,18 @@ fn build_dns_engine_from_config(
         {
             Arc::new(SystemUpstream::new(srv.tag.clone()))
         } else if addr_str.eq_ignore_ascii_case("hosts") {
-            Arc::new(zurvan_dns::HostsUpstream::from_system_hosts(srv.tag.clone()))
+            Arc::new(zurvan_dns::HostsUpstream::from_system_hosts(
+                srv.tag.clone(),
+            ))
         } else if addr_str.eq_ignore_ascii_case("tailscale") {
-            let resolver = match ts_dns_resolver.clone() {
-                Some(r) => r,
-                None => {
-                    warn!(
-                        tag = %srv.tag,
-                        "Tailscale DNS upstream configured without any Tailscale outbound"
-                    );
-                    zurvan_dns::TailscaleDnsResolver::new()
-                }
+            let resolver = if let Some(r) = ts_dns_resolver.cloned() {
+                r
+            } else {
+                warn!(
+                    tag = %srv.tag,
+                    "Tailscale DNS upstream configured without any Tailscale outbound"
+                );
+                zurvan_dns::TailscaleDnsResolver::new()
             };
             Arc::new(zurvan_dns::TailscaleDnsUpstream::new(
                 srv.tag.clone(),
@@ -4013,9 +4032,13 @@ fn build_dns_engine_from_config(
             };
             Arc::new(zurvan_dns::RcodeUpstream::new(srv.tag.clone(), code))
         } else if let Some(rest) = addr_str.strip_prefix("dhcp://") {
-            let iface = (!rest.is_empty() && !rest.eq_ignore_ascii_case("auto"))
-                .then(|| rest.to_owned());
-            Arc::new(zurvan_dns::DhcpUpstream::new(srv.tag.clone(), iface, timeout))
+            let iface =
+                (!rest.is_empty() && !rest.eq_ignore_ascii_case("auto")).then(|| rest.to_owned());
+            Arc::new(zurvan_dns::DhcpUpstream::new(
+                srv.tag.clone(),
+                iface,
+                timeout,
+            ))
         } else if let Some(rest) = addr_str.strip_prefix("https://") {
             let (host_port, path) = match rest.find('/') {
                 Some(idx) => (&rest[..idx], &rest[idx..]),
@@ -4307,10 +4330,9 @@ impl zurvan_common::Outbound for BalancerOutbound {
     fn dial_udp<'a>(&'a self, meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedPacketConn>> {
         Box::pin(async move {
             let target = self.pick_member()?;
-            let ob = self
-                .mgr
-                .get(&target)
-                .ok_or_else(|| ZurvanError::Other(format!("balancer target '{target}' not found")))?;
+            let ob = self.mgr.get(&target).ok_or_else(|| {
+                ZurvanError::Other(format!("balancer target '{target}' not found"))
+            })?;
             ob.dial_udp(meta).await
         })
     }
@@ -4576,7 +4598,8 @@ fn spawn_reverse_bridges(
                             } else {
                                 ip
                             };
-                            (ib.listen_port > 0).then_some(SocketAddr::new(connect_ip, ib.listen_port))
+                            (ib.listen_port > 0)
+                                .then_some(SocketAddr::new(connect_ip, ib.listen_port))
                         });
 
                     let mut target_stream: BoxedStream = if let Some(addr) = target_local_addr {

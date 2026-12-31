@@ -870,7 +870,8 @@ impl NoResponseFallbackOutbound {
     }
 }
 
-type FallbackDialFut = Pin<Box<dyn std::future::Future<Output = std::io::Result<Box<dyn ProxyStream>>> + Send>>;
+type FallbackDialFut =
+    Pin<Box<dyn std::future::Future<Output = std::io::Result<Box<dyn ProxyStream>>> + Send>>;
 
 enum FallbackStreamState {
     Probing {
@@ -1076,8 +1077,12 @@ impl tokio::io::AsyncWrite for NoResponseFallbackStream {
     ) -> std::task::Poll<std::io::Result<()>> {
         match &mut self.state {
             FallbackStreamState::PrimaryConfirmed { primary }
-            | FallbackStreamState::Probing { primary, .. } => Pin::new(primary.as_mut()).poll_flush(cx),
-            FallbackStreamState::FallbackActive { fallback } => Pin::new(fallback.as_mut()).poll_flush(cx),
+            | FallbackStreamState::Probing { primary, .. } => {
+                Pin::new(primary.as_mut()).poll_flush(cx)
+            }
+            FallbackStreamState::FallbackActive { fallback } => {
+                Pin::new(fallback.as_mut()).poll_flush(cx)
+            }
             FallbackStreamState::Switching { fut } => match fut.as_mut().poll(cx) {
                 std::task::Poll::Ready(Ok(fallback)) => {
                     self.state = FallbackStreamState::FallbackActive { fallback };

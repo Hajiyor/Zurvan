@@ -35,12 +35,12 @@ const MASTER_SESSION_IDLE: Duration = Duration::from_secs(60);
 
 #[inline]
 const fn seq16_gt(a: u16, b: u16) -> bool {
-    (a.wrapping_sub(b) as i16) > 0
+    a.wrapping_sub(b).cast_signed() > 0
 }
 
 #[inline]
 const fn seq16_ge(a: u16, b: u16) -> bool {
-    (a.wrapping_sub(b) as i16) >= 0
+    a.wrapping_sub(b).cast_signed() >= 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -110,12 +110,12 @@ impl MasterCipher {
         salt
     }
 
-    fn nonce_from_hdr(session_id: u8, seq: u16, dir: u8, salt: &[u8; MASTER_SALT_LEN]) -> [u8; 12] {
+    fn nonce_from_hdr(session_id: u8, seq: u16, dir: u8, salt: [u8; MASTER_SALT_LEN]) -> [u8; 12] {
         let mut n = [0_u8; 12];
         n[0] = dir;
         n[1] = session_id;
         n[2..4].copy_from_slice(&seq.to_be_bytes());
-        n[4..12].copy_from_slice(salt);
+        n[4..12].copy_from_slice(&salt);
         n
     }
 
@@ -136,7 +136,7 @@ impl MasterCipher {
             return Ok(Vec::new());
         }
         let salt = self.next_salt();
-        let nonce = Self::nonce_from_hdr(session_id, seq, dir, &salt);
+        let nonce = Self::nonce_from_hdr(session_id, seq, dir, salt);
         let body = match self.mode {
             MasterDnsEncryption::Xor => {
                 let mut out = plaintext.to_vec();
@@ -173,12 +173,14 @@ impl MasterCipher {
             return Ok(Vec::new());
         }
         if ciphertext.len() < MASTER_SALT_LEN {
-            return Err(ZurvanError::Protocol("masterdns ciphertext truncated".into()));
+            return Err(ZurvanError::Protocol(
+                "masterdns ciphertext truncated".into(),
+            ));
         }
         let mut salt = [0_u8; MASTER_SALT_LEN];
         salt.copy_from_slice(&ciphertext[..MASTER_SALT_LEN]);
         let body = &ciphertext[MASTER_SALT_LEN..];
-        let nonce = Self::nonce_from_hdr(session_id, seq, dir, &salt);
+        let nonce = Self::nonce_from_hdr(session_id, seq, dir, salt);
         match self.mode {
             MasterDnsEncryption::Xor => {
                 let mut out = body.to_vec();

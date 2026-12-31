@@ -268,7 +268,10 @@ fn phase4_srs_binary_ruleset_and_singbox_actions() {
         OutboundSettings::Tailscale { .. }
     ));
     assert_eq!(conv.config.route.rule_sets.len(), 1);
-    assert_eq!(conv.config.route.rule_sets[0].update_interval_secs, Some(86_400));
+    assert_eq!(
+        conv.config.route.rule_sets[0].update_interval_secs,
+        Some(86_400)
+    );
     assert_eq!(conv.config.route.rules[1].action, RuleAction::RejectDrop);
 }
 
@@ -290,7 +293,10 @@ async fn phase5_and_6_tailscale_server_client_derp_disco_magicdns() {
     let cmm = DiscoMessage::CallMeMaybe {
         my_endpoints: vec!["198.51.100.10:41641".parse().unwrap()],
     };
-    assert_eq!(decode_disco_message(&encode_disco_message(&cmm)).unwrap(), cmm);
+    assert_eq!(
+        decode_disco_message(&encode_disco_message(&cmm)).unwrap(),
+        cmm
+    );
 
     let ts_ob = TailscaleOutbound::new(TailscaleOutboundConfig {
         tag: "ts-client".to_owned(),
@@ -319,7 +325,10 @@ async fn phase5_and_6_tailscale_server_client_derp_disco_magicdns() {
             resolvers: vec!["100.100.100.100".parse().unwrap()],
         },
     });
-    assert_eq!(ts_ob.resolve_magic_dns("exit-node.tailnet.ts.net"), vec![peer_ip]);
+    assert_eq!(
+        ts_ob.resolve_magic_dns("exit-node.tailnet.ts.net"),
+        vec![peer_ip]
+    );
 
     let mut disco = DiscoEndpointTable::new();
     disco.record_pong(

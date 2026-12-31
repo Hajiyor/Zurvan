@@ -35,10 +35,19 @@ const SALSA20_SIGMA: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DerpFrame {
     ServerKey([u8; 32]),
-    ClientInfo { node_key: [u8; 32], payload: Vec<u8> },
+    ClientInfo {
+        node_key: [u8; 32],
+        payload: Vec<u8>,
+    },
     ServerInfo(Vec<u8>),
-    SendPacket { dst_key: [u8; 32], payload: Vec<u8> },
-    RecvPacket { src_key: [u8; 32], payload: Vec<u8> },
+    SendPacket {
+        dst_key: [u8; 32],
+        payload: Vec<u8>,
+    },
+    RecvPacket {
+        src_key: [u8; 32],
+        payload: Vec<u8>,
+    },
     KeepAlive,
     NotePreferred(bool),
     PeerGone([u8; 32]),
@@ -176,7 +185,10 @@ pub fn decode_derp_frame(kind: u8, body: &[u8]) -> Result<DerpFrame> {
     }
 }
 
-pub async fn write_derp_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &DerpFrame) -> Result<()> {
+pub async fn write_derp_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &DerpFrame,
+) -> Result<()> {
     let encoded = encode_derp_frame(frame)?;
     writer.write_all(&encoded).await?;
     writer.flush().await?;
@@ -202,9 +214,7 @@ pub async fn read_derp_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Der
 }
 
 pub fn build_derp_upgrade_request(host: &str) -> String {
-    format!(
-        "GET /derp HTTP/1.1\r\nHost: {host}\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n"
-    )
+    format!("GET /derp HTTP/1.1\r\nHost: {host}\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n")
 }
 
 fn salsa20_core(x: &mut [u32; 16]) {
@@ -492,7 +502,9 @@ pub fn nacl_box_open(
     self_private: &[u8; 32],
 ) -> Result<Vec<u8>> {
     if ciphertext.len() < 16 {
-        return Err(ZurvanError::Protocol("nacl box ciphertext too short".into()));
+        return Err(ZurvanError::Protocol(
+            "nacl box ciphertext too short".into(),
+        ));
     }
     let shared = X25519Keypair::from_secret_bytes(*self_private).diffie_hellman(peer_public);
     let shared_key = hsalsa20(shared.as_bytes(), &[0_u8; 16]);
@@ -508,7 +520,9 @@ pub fn nacl_box_open(
 
     let expected_tag = poly1305_mac(&poly_key, &ciphertext[16..]);
     if !bool::from(expected_tag.ct_eq(&ciphertext[..16])) {
-        return Err(ZurvanError::Protocol("nacl box authentication failed".into()));
+        return Err(ZurvanError::Protocol(
+            "nacl box authentication failed".into(),
+        ));
     }
 
     let ct = &ciphertext[16..];
@@ -616,7 +630,16 @@ impl DerpClient {
         } else {
             node.derp_port
         };
-        Self::connect_parts(true, connect_host, sni, port, node_private_key, dialer, timeout).await
+        Self::connect_parts(
+            true,
+            connect_host,
+            sni,
+            port,
+            node_private_key,
+            dialer,
+            timeout,
+        )
+        .await
     }
 
     pub async fn connect_url(
@@ -626,7 +649,16 @@ impl DerpClient {
         timeout: Duration,
     ) -> Result<Self> {
         let (is_https, host, port) = parse_control_url(url)?;
-        Self::connect_parts(is_https, &host, &host, port, node_private_key, dialer, timeout).await
+        Self::connect_parts(
+            is_https,
+            &host,
+            &host,
+            port,
+            node_private_key,
+            dialer,
+            timeout,
+        )
+        .await
     }
 
     async fn connect_parts(
@@ -955,7 +987,9 @@ impl DerpServer {
                 break pos + 4;
             }
             if head.len() > 16 * 1024 {
-                return Err(ZurvanError::Protocol("DERP upgrade request too large".into()));
+                return Err(ZurvanError::Protocol(
+                    "DERP upgrade request too large".into(),
+                ));
             }
         };
         let req_head = String::from_utf8_lossy(&head[..header_end]);
@@ -995,7 +1029,9 @@ impl DerpServer {
             return Err(ZurvanError::Protocol("expected DERP ClientInfo".into()));
         };
         if payload.len() < 40 {
-            return Err(ZurvanError::Protocol("truncated DERP ClientInfo box".into()));
+            return Err(ZurvanError::Protocol(
+                "truncated DERP ClientInfo box".into(),
+            ));
         }
         let mut nonce = [0_u8; 24];
         nonce.copy_from_slice(&payload[..24]);

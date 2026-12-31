@@ -142,10 +142,7 @@ pub fn build_route_plan(cfg: &TunRouteConfig) -> Vec<RouteAction> {
                     "ip -6 route replace prohibit default table {}",
                     cfg.route_table
                 ),
-                rollback_cmd: format!(
-                    "ip -6 route del prohibit default table {}",
-                    cfg.route_table
-                ),
+                rollback_cmd: format!("ip -6 route del prohibit default table {}", cfg.route_table),
             });
         } else {
             actions.push(RouteAction {

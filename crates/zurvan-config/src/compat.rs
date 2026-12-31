@@ -216,7 +216,10 @@ pub fn convert_clash_yaml(input: &str) -> Result<ConversionResult, ConfigError> 
                         hop_interval: item
                             .get("hop-interval")
                             .or_else(|| item.get("hop_interval"))
-                            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(parse_duration_secs))),
+                            .and_then(|v| {
+                                v.as_u64()
+                                    .or_else(|| v.as_str().and_then(parse_duration_secs))
+                            }),
                         tls: parse_clash_tls(item, true, sni),
                     }
                 }
@@ -481,12 +484,8 @@ fn convert_sing_box(root: &Value) -> Result<ConversionResult, ConfigError> {
                         .unwrap_or(false),
                 },
                 "tun" => {
-                    let mut inet4_address = item
-                        .get("inet4_address")
-                        .and_then(parse_first_ipnet);
-                    let mut inet6_address = item
-                        .get("inet6_address")
-                        .and_then(parse_first_ipnet);
+                    let mut inet4_address = item.get("inet4_address").and_then(parse_first_ipnet);
+                    let mut inet6_address = item.get("inet6_address").and_then(parse_first_ipnet);
                     if let Some(addrs) = item.get("address").and_then(Value::as_array) {
                         for a in addrs {
                             if let Some(s) = a.as_str()
@@ -620,9 +619,10 @@ fn convert_sing_box(root: &Value) -> Result<ConversionResult, ConfigError> {
                         })
                     }),
                     ports: parse_server_ports(item.get("server_ports")),
-                    hop_interval: item
-                        .get("hop_interval")
-                        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(parse_duration_secs))),
+                    hop_interval: item.get("hop_interval").and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(parse_duration_secs))
+                    }),
                     tls: parse_sb_tls(item.get("tls")),
                 },
                 "tuic" => OutboundSettings::Tuic {
@@ -646,9 +646,10 @@ fn convert_sing_box(root: &Value) -> Result<ConversionResult, ConfigError> {
                 "urltest" => OutboundSettings::UrlTest {
                     outbounds: str_vec_field(item, "outbounds"),
                     url: item.get("url").and_then(Value::as_str).map(str::to_owned),
-                    interval_secs: item
-                        .get("interval")
-                        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(parse_duration_secs))),
+                    interval_secs: item.get("interval").and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(parse_duration_secs))
+                    }),
                     tolerance_ms: item.get("tolerance").and_then(Value::as_u64),
                 },
                 other => {
@@ -720,9 +721,10 @@ fn convert_sing_box(root: &Value) -> Result<ConversionResult, ConfigError> {
                         .get("accept_routes")
                         .and_then(Value::as_bool)
                         .unwrap_or(true),
-                    udp_timeout_secs: item
-                        .get("udp_timeout")
-                        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(parse_duration_secs))),
+                    udp_timeout_secs: item.get("udp_timeout").and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(parse_duration_secs))
+                    }),
                     derp_url: item
                         .get("derp_url")
                         .or_else(|| item.get("relay_url"))
@@ -749,13 +751,10 @@ fn convert_sing_box(root: &Value) -> Result<ConversionResult, ConfigError> {
                     .and_then(Value::as_str)
                     .map(std::path::PathBuf::from);
                 let url = rs.get("url").and_then(Value::as_str).map(str::to_owned);
-                let update_interval_secs = rs
-                    .get("update_interval")
-                    .and_then(|v| {
-                        v.as_u64().or_else(|| {
-                            v.as_str().and_then(parse_duration_secs)
-                        })
-                    });
+                let update_interval_secs = rs.get("update_interval").and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(parse_duration_secs))
+                });
                 rule_sets.push(RuleSetConfig {
                     tag: tag.to_owned(),
                     path,
@@ -1299,7 +1298,10 @@ fn parse_clash_transport(item: &Value) -> Option<TransportConfig> {
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 host: opts
-                    .and_then(|o| o.pointer("/headers/Host").or_else(|| o.pointer("/headers/host")))
+                    .and_then(|o| {
+                        o.pointer("/headers/Host")
+                            .or_else(|| o.pointer("/headers/host"))
+                    })
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 early_data_header: opts
@@ -1327,8 +1329,9 @@ fn parse_clash_transport(item: &Value) -> Option<TransportConfig> {
                 path: opts
                     .and_then(|o| o.get("path"))
                     .and_then(|v| {
-                        v.as_str()
-                            .or_else(|| v.as_array().and_then(|a| a.first()).and_then(Value::as_str))
+                        v.as_str().or_else(|| {
+                            v.as_array().and_then(|a| a.first()).and_then(Value::as_str)
+                        })
                     })
                     .map(str::to_owned),
                 host: opts
@@ -1338,8 +1341,9 @@ fn parse_clash_transport(item: &Value) -> Option<TransportConfig> {
                             .or_else(|| o.pointer("/headers/host"))
                     })
                     .and_then(|v| {
-                        v.as_str()
-                            .or_else(|| v.as_array().and_then(|a| a.first()).and_then(Value::as_str))
+                        v.as_str().or_else(|| {
+                            v.as_array().and_then(|a| a.first()).and_then(Value::as_str)
+                        })
                     })
                     .map(str::to_owned),
             })
@@ -1394,7 +1398,10 @@ fn parse_sb_transport(val: Option<&Value>) -> Option<TransportConfig> {
 fn parse_first_ipnet(val: &Value) -> Option<ipnet::IpNet> {
     match val {
         Value::String(s) => s.parse().ok(),
-        Value::Array(arr) => arr.iter().filter_map(Value::as_str).find_map(|s| s.parse().ok()),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .find_map(|s| s.parse().ok()),
         _ => None,
     }
 }
@@ -1602,18 +1609,17 @@ pub(crate) fn parse_xhttp_extra_value(
     let Some(obj) = extra.and_then(Value::as_object) else {
         return (None, None, None);
     };
-    let sc_max = obj
-        .get("scMaxEachPostBytes")
-        .and_then(parse_range_or_usize);
-    let xmux = obj.get("xmux").and_then(Value::as_object).map(|x| {
-        XmuxSettings {
+    let sc_max = obj.get("scMaxEachPostBytes").and_then(parse_range_or_usize);
+    let xmux = obj
+        .get("xmux")
+        .and_then(Value::as_object)
+        .map(|x| XmuxSettings {
             max_concurrency: x.get("maxConcurrency").and_then(parse_range_or_usize),
             max_connections: x.get("maxConnections").and_then(parse_range_or_usize),
             c_max_reuse_times: x.get("cMaxReuseTimes").and_then(parse_range_or_usize),
             h_max_request_times: x.get("hMaxRequestTimes").and_then(parse_range_or_usize),
             h_max_reusable_secs: x.get("hMaxReusableSecs").and_then(parse_range_or_u64),
-        }
-    });
+        });
     let download = obj
         .get("downloadSettings")
         .and_then(parse_xhttp_download_settings);
@@ -1622,24 +1628,18 @@ pub(crate) fn parse_xhttp_extra_value(
 
 fn parse_xray_sockopt(sockopt: Option<&Value>) -> Option<OutboundSockoptConfig> {
     let obj = sockopt?.as_object()?;
-    let dial_mode = obj
-        .get("dialMode")
-        .and_then(|v| {
-            if let Some(s) = v.as_str() {
-                Some(s.to_owned())
-            } else {
-                v.as_object()
-                    .and_then(|m| m.get("mode").or_else(|| m.get("type")))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            }
-        });
-    let tcp_user_timeout_ms = obj
-        .get("tcpUserTimeout")
-        .and_then(Value::as_u64);
-    let tcp_handshake_timeout_ms = obj
-        .get("tcpHandshakeTimeout")
-        .and_then(Value::as_u64);
+    let dial_mode = obj.get("dialMode").and_then(|v| {
+        if let Some(s) = v.as_str() {
+            Some(s.to_owned())
+        } else {
+            v.as_object()
+                .and_then(|m| m.get("mode").or_else(|| m.get("type")))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        }
+    });
+    let tcp_user_timeout_ms = obj.get("tcpUserTimeout").and_then(Value::as_u64);
+    let tcp_handshake_timeout_ms = obj.get("tcpHandshakeTimeout").and_then(Value::as_u64);
     let happy_eyeballs = obj
         .get("happyEyeballs")
         .and_then(Value::as_object)
@@ -1650,9 +1650,7 @@ fn parse_xray_sockopt(sockopt: Option<&Value>) -> Option<OutboundSockoptConfig> 
                 .get("interleave")
                 .and_then(Value::as_u64)
                 .and_then(|v| usize::try_from(v).ok()),
-            assurance_first_interleave: h
-                .get("assuranceFirstInterleave")
-                .and_then(Value::as_bool),
+            assurance_first_interleave: h.get("assuranceFirstInterleave").and_then(Value::as_bool),
             success_definition: h
                 .get("successDefinition")
                 .and_then(Value::as_str)

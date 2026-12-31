@@ -189,7 +189,9 @@ impl Inbound for TunInbound {
                     zurvan_tun::WindowsTunDevice::open(&tun_cfg)
                 })
                 .await
-                .map_err(|err| ZurvanError::Other(format!("Windows TUN open task failed: {err}")))??;
+                .map_err(|err| {
+                    ZurvanError::Other(format!("Windows TUN open task failed: {err}"))
+                })??;
                 if cancel.is_cancelled() {
                     drop(device);
                     return Ok(());

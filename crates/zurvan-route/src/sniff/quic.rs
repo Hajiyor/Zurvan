@@ -4,7 +4,9 @@ use aes_gcm::{AeadInPlace, Aes128Gcm, Nonce};
 use hkdf::Hkdf;
 use sha2::Sha256;
 
-use crate::sniff::tls::{OwnedTlsSniff, parse_client_hello_alpn_list, parse_client_hello_handshake};
+use crate::sniff::tls::{
+    OwnedTlsSniff, parse_client_hello_alpn_list, parse_client_hello_handshake,
+};
 
 const QUIC_V1: u32 = 0x0000_0001;
 const QUIC_V2: u32 = 0x6b33_43cf;
@@ -304,11 +306,7 @@ fn reassemble_contiguous_crypto(segments: &[CryptoSegment]) -> Option<Vec<u8>> {
             out.extend_from_slice(&data[overlap..overlap + take]);
         }
     }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {

@@ -26,7 +26,7 @@ const MAX_MKCP_RTO: Duration = Duration::from_secs(2);
 
 #[inline]
 const fn seq_ge(a: u32, b: u32) -> bool {
-    (a.wrapping_sub(b) as i32) >= 0
+    a.wrapping_sub(b).cast_signed() >= 0
 }
 
 #[derive(Debug)]
@@ -207,16 +207,30 @@ fn open_mkcp_packet(wire: &[u8], seed: Option<&[u8; 32]>) -> Option<Vec<u8>> {
 pub async fn connect_mkcp(remote: SocketAddr, config: MkcpConfig) -> Result<BoxedStream> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let bind_addr: SocketAddr = if remote.is_ipv6() {
-        "[::]:0".parse().map_err(|e| ZurvanError::Other(format!("{e}")))?
+        "[::]:0"
+            .parse()
+            .map_err(|e| ZurvanError::Other(format!("{e}")))?
     } else {
-        "0.0.0.0:0".parse().map_err(|e| ZurvanError::Other(format!("{e}")))?
+        "0.0.0.0:0"
+            .parse()
+            .map_err(|e| ZurvanError::Other(format!("{e}")))?
     };
     let sock = Arc::new(UdpSocket::bind(bind_addr).await?);
     sock.connect(remote).await?;
     let conv: u32 = rand::random();
-    let seed_key = config.seed.as_deref().map(|s| *blake3::hash(s.as_bytes()).as_bytes());
+    let seed_key = config
+        .seed
+        .as_deref()
+        .map(|s| *blake3::hash(s.as_bytes()).as_bytes());
     let max_chunk = usize::from(config.mtu.max(128))
-        .saturating_sub(MKCP_HEADER_LEN + if seed_key.is_some() { MKCP_NONCE_LEN } else { 0 })
+        .saturating_sub(
+            MKCP_HEADER_LEN
+                + if seed_key.is_some() {
+                    MKCP_NONCE_LEN
+                } else {
+                    0
+                },
+        )
         .max(64);
     let tti = Duration::from_millis(u64::from(config.tti_ms.clamp(10, 200)));
     let base_rto = tti.max(Duration::from_millis(50));
@@ -356,9 +370,19 @@ impl MkcpListener {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let sock = Arc::new(UdpSocket::bind(addr).await?);
         let local_addr = sock.local_addr()?;
-        let seed_key = config.seed.as_deref().map(|s| *blake3::hash(s.as_bytes()).as_bytes());
+        let seed_key = config
+            .seed
+            .as_deref()
+            .map(|s| *blake3::hash(s.as_bytes()).as_bytes());
         let max_chunk = usize::from(config.mtu.max(128))
-            .saturating_sub(MKCP_HEADER_LEN + if seed_key.is_some() { MKCP_NONCE_LEN } else { 0 })
+            .saturating_sub(
+                MKCP_HEADER_LEN
+                    + if seed_key.is_some() {
+                        MKCP_NONCE_LEN
+                    } else {
+                        0
+                    },
+            )
             .max(64);
         let tti = Duration::from_millis(u64::from(config.tti_ms.clamp(10, 200)));
         let base_rto = tti.max(Duration::from_millis(50));
@@ -367,7 +391,8 @@ impl MkcpListener {
         let tok = cancel.clone();
 
         tokio::spawn(async move {
-            let mut sessions: HashMap<(SocketAddr, u32), mpsc::Sender<MkcpSegment>> = HashMap::new();
+            let mut sessions: HashMap<(SocketAddr, u32), mpsc::Sender<MkcpSegment>> =
+                HashMap::new();
             let mut udp_buf = vec![0_u8; 65535];
             loop {
                 tokio::select! {

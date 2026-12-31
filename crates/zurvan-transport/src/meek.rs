@@ -52,7 +52,9 @@ pub fn parse_meek_http_response(raw: &[u8]) -> Result<Vec<u8>> {
     let head = String::from_utf8_lossy(&raw[..sep]);
     if !head.contains(" 200 ") {
         let first = head.lines().next().unwrap_or("unknown");
-        return Err(ZurvanError::Protocol(format!("meek HTTP rejected: {first}")));
+        return Err(ZurvanError::Protocol(format!(
+            "meek HTTP rejected: {first}"
+        )));
     }
     Ok(raw[sep + 4..].to_vec())
 }

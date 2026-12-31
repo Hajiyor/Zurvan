@@ -340,8 +340,9 @@ static DEFAULT_OUTBOUND_IF_INDEX: std::sync::atomic::AtomicU32 =
 
 type DnsCacheMap = std::collections::HashMap<(String, u16), (Vec<SocketAddr>, std::time::Instant)>;
 static DNS_CACHE: std::sync::OnceLock<std::sync::Mutex<DnsCacheMap>> = std::sync::OnceLock::new();
-static DNS_INFLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, u16)>>> =
-    std::sync::OnceLock::new();
+static DNS_INFLIGHT: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<(String, u16)>>,
+> = std::sync::OnceLock::new();
 const DNS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 const DNS_CACHE_MAX_ENTRIES: usize = 4096;
 
@@ -465,7 +466,12 @@ pub async fn resolve_host_cached(
                         && let Some(c) = DNS_CACHE.get()
                         && let Ok(mut guard) = c.lock()
                     {
-                        insert_dns_cache(&mut guard, bg_key.clone(), addrs, std::time::Instant::now());
+                        insert_dns_cache(
+                            &mut guard,
+                            bg_key.clone(),
+                            addrs,
+                            std::time::Instant::now(),
+                        );
                     }
                 }
                 if let Some(inf) = DNS_INFLIGHT.get()
@@ -515,11 +521,13 @@ pub async fn connect_tcp_host(
 
     let addrs = resolve_host_cached(host, port, timeout).await?;
     let ips: Vec<std::net::IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
-    let ordered: Vec<SocketAddr> =
-        crate::happy_eyeballs::order_addresses(&ips, crate::happy_eyeballs::DomainStrategy::PreferIpv4)
-            .into_iter()
-            .map(|ip| SocketAddr::new(ip, port))
-            .collect();
+    let ordered: Vec<SocketAddr> = crate::happy_eyeballs::order_addresses(
+        &ips,
+        crate::happy_eyeballs::DomainStrategy::PreferIpv4,
+    )
+    .into_iter()
+    .map(|ip| SocketAddr::new(ip, port))
+    .collect();
     if ordered.len() == 1 {
         return dialer.connect(ordered[0]).await;
     }

@@ -374,7 +374,10 @@ port_range = ["443:80"]
 
         let ssh_uri = "ssh://alice:pw@example.com:22?pk_path=/etc/passwd&host_key=SHA256:abc#s";
         let ssh_ob = parse_share_uri(ssh_uri).unwrap();
-        if let OutboundSettings::Ssh { private_key_path, .. } = ssh_ob.settings {
+        if let OutboundSettings::Ssh {
+            private_key_path, ..
+        } = ssh_ob.settings
+        {
             assert!(private_key_path.is_none());
         } else {
             panic!("expected SSH outbound");

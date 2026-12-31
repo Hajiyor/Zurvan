@@ -919,7 +919,8 @@ mod dat_srs_tests {
         let mut srs_compiler = RuleSetCompiler::new();
         srs_compiler.add_suffix_domain("example.org");
         srs_compiler.add_cidr("10.0.0.0/8".parse().unwrap());
-        let srs = crate::srs::encode_srs(&srs_compiler.finish(), crate::srs::SRS_VERSION_1).unwrap();
+        let srs =
+            crate::srs::encode_srs(&srs_compiler.finish(), crate::srs::SRS_VERSION_1).unwrap();
 
         let mut c = RuleSetCompiler::new();
         assert_eq!(
@@ -944,7 +945,10 @@ mod legacy_zrs_compat_tests {
     #[test]
     fn loads_legacy_v010_zrs_payload() {
         let legacy = LegacyRuleSetDataV1 {
-            v4_ranges: vec![(u32::from(Ipv4Addr::new(10, 0, 0, 0)), u32::from(Ipv4Addr::new(10, 0, 0, 255)))],
+            v4_ranges: vec![(
+                u32::from(Ipv4Addr::new(10, 0, 0, 0)),
+                u32::from(Ipv4Addr::new(10, 0, 0, 255)),
+            )],
             v6_ranges: Vec::new(),
             exact_domains: vec!["ads.example.com".to_owned()],
             suffix_domains: vec!["tracker.test".to_owned()],

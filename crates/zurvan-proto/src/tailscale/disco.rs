@@ -12,17 +12,9 @@ pub const DISCO_TYPE_CALL_ME_MAYBE: u8 = 0x03;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiscoMessage {
-    Ping {
-        tx_id: [u8; 12],
-        node_key: [u8; 32],
-    },
-    Pong {
-        tx_id: [u8; 12],
-        src: SocketAddr,
-    },
-    CallMeMaybe {
-        my_endpoints: Vec<SocketAddr>,
-    },
+    Ping { tx_id: [u8; 12], node_key: [u8; 32] },
+    Pong { tx_id: [u8; 12], src: SocketAddr },
+    CallMeMaybe { my_endpoints: Vec<SocketAddr> },
 }
 
 pub fn is_disco_packet(raw: &[u8]) -> bool {
@@ -148,7 +140,12 @@ impl DiscoEndpointTable {
         Self::default()
     }
 
-    pub fn upsert_peer(&mut self, node_key: [u8; 32], home_derp: u16, endpoint: Option<SocketAddr>) {
+    pub fn upsert_peer(
+        &mut self,
+        node_key: [u8; 32],
+        home_derp: u16,
+        endpoint: Option<SocketAddr>,
+    ) {
         self.peers
             .entry(node_key)
             .and_modify(|e| {
@@ -180,7 +177,11 @@ impl DiscoEndpointTable {
         entry.last_pong = Some(Instant::now());
     }
 
-    pub fn best_direct_endpoint(&self, node_key: &[u8; 32], max_age: Duration) -> Option<SocketAddr> {
+    pub fn best_direct_endpoint(
+        &self,
+        node_key: &[u8; 32],
+        max_age: Duration,
+    ) -> Option<SocketAddr> {
         let state = self.peers.get(node_key)?;
         if let Some(last) = state.last_pong
             && last.elapsed() > max_age

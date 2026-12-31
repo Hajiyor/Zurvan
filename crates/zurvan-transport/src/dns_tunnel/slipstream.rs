@@ -694,11 +694,8 @@ impl SlipstreamServer {
         }
 
         if pushed_full && state.queue.lock().await.is_empty() {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(25),
-                state.down_notify.notified(),
-            )
-            .await;
+            let _ =
+                tokio::time::timeout(Duration::from_millis(25), state.down_notify.notified()).await;
         }
 
         let cap = self.cfg.max_response_bytes.min(1100);

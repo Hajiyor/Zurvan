@@ -104,6 +104,9 @@ where
     copy_bidirectional_with_hook(a, b, counters, cancel, config, &NoopFastPath).await
 }
 
+const MAX_POLL_ITERS: usize = 16;
+
+#[allow(clippy::too_many_lines)]
 pub async fn copy_bidirectional_with_hook<A, B, H>(
     a: &mut A,
     b: &mut B,
@@ -156,7 +159,6 @@ where
                     return Poll::Ready(Err(ZurvanError::Cancelled));
                 }
 
-                const MAX_POLL_ITERS: usize = 16;
                 let mut made_progress = false;
                 let mut iters = 0_usize;
 

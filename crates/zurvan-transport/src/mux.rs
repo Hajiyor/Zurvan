@@ -149,7 +149,10 @@ impl MuxSession {
                                     .await
                                     .is_err()
                                     {
-                                        tracing::warn!(stream_id = id, "mux slow stream overflow; resetting stream");
+                                        tracing::warn!(
+                                            stream_id = id,
+                                            "mux slow stream overflow; resetting stream"
+                                        );
                                         r_streams.remove(&id);
                                         let fin = encode_mux_frame(CMD_FIN, id, &[], 0);
                                         let _ = r_out_tx.try_send(fin);

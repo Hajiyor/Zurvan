@@ -17,8 +17,10 @@ impl HostsResolver {
     }
 
     pub fn insert(&mut self, domain: &str, ips: Vec<IpAddr>) {
-        self.entries
-            .insert(domain.trim().trim_end_matches('.').to_ascii_lowercase(), ips);
+        self.entries.insert(
+            domain.trim().trim_end_matches('.').to_ascii_lowercase(),
+            ips,
+        );
     }
 
     pub fn parse_hosts_text(&mut self, content: &str) {
@@ -280,7 +282,9 @@ impl MultiPoolFakeIp {
             }
         }
         if v4_indices.is_empty() {
-            return Err(ZurvanError::Protocol("no IPv4 FakeDNS pool configured".into()));
+            return Err(ZurvanError::Protocol(
+                "no IPv4 FakeDNS pool configured".into(),
+            ));
         }
         for &idx in &v4_indices {
             if let Some(existing) = guard[idx].contains_domain(domain) {
@@ -312,7 +316,9 @@ impl MultiPoolFakeIp {
             }
         }
         if v6_indices.is_empty() {
-            return Err(ZurvanError::Protocol("no IPv6 FakeDNS pool configured".into()));
+            return Err(ZurvanError::Protocol(
+                "no IPv6 FakeDNS pool configured".into(),
+            ));
         }
         for &idx in &v6_indices {
             if let Some(existing) = guard[idx].contains_domain(domain) {
@@ -398,7 +404,11 @@ where
                     resp.add_answer(Record::from_rdata(q.name().clone(), 60, RData::A(A(v4))));
                 }
                 (RecordType::AAAA | RecordType::ANY, IpAddr::V6(v6)) => {
-                    resp.add_answer(Record::from_rdata(q.name().clone(), 60, RData::AAAA(AAAA(v6))));
+                    resp.add_answer(Record::from_rdata(
+                        q.name().clone(),
+                        60,
+                        RData::AAAA(AAAA(v6)),
+                    ));
                 }
                 _ => {}
             }
@@ -412,7 +422,10 @@ where
     resp
 }
 
-fn build_dns_rcode_message(query: &hickory_proto::op::Message, rcode: u8) -> hickory_proto::op::Message {
+fn build_dns_rcode_message(
+    query: &hickory_proto::op::Message,
+    rcode: u8,
+) -> hickory_proto::op::Message {
     use hickory_proto::op::{Message, MessageType, ResponseCode};
 
     let mut resp = Message::new();
@@ -534,7 +547,9 @@ impl DhcpUpstream {
         let mut upstreams: Vec<crate::UdpUpstream> = discovered
             .servers
             .into_iter()
-            .map(|ip| crate::UdpUpstream::new(tag.clone(), std::net::SocketAddr::new(ip, 53), timeout))
+            .map(|ip| {
+                crate::UdpUpstream::new(tag.clone(), std::net::SocketAddr::new(ip, 53), timeout)
+            })
             .collect();
         if upstreams.is_empty() {
             upstreams.push(crate::UdpUpstream::new(

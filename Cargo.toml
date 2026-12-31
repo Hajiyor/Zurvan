@@ -130,6 +130,11 @@ cast_sign_loss = "allow"
 cast_precision_loss = "allow"
 doc_markdown = "allow"
 struct_excessive_bools = "allow"
+too_many_lines = "allow"
+items_after_statements = "allow"
+large_enum_variant = "allow"
+type_complexity = "allow"
+similar_names = "allow"
 
 [profile.release]
 opt-level = "z"

@@ -5,9 +5,7 @@ use std::task::{Context, Poll};
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use zurvan_common::{BoxedStream, ProxyStream, Result, ZurvanError};
-use zurvan_transport::{
-    WsConfig, WsStream, decode_grpc_gun_frame, encode_grpc_gun_frame,
-};
+use zurvan_transport::{WsConfig, WsStream, decode_grpc_gun_frame, encode_grpc_gun_frame};
 
 #[derive(Debug, Clone, Default)]
 pub enum ServerTransport {
@@ -167,18 +165,12 @@ impl AsyncWrite for H2ServerProxyStream {
         };
         this.send.reserve_capacity(payload.len());
         match this.send.poll_capacity(cx) {
-            Poll::Pending => {
-                return Poll::Pending;
-            }
-            Poll::Ready(None) => {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "H2 send stream closed",
-                )));
-            }
-            Poll::Ready(Some(Err(e))) => {
-                return Poll::Ready(Err(io::Error::other(e.to_string())));
-            }
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "H2 send stream closed",
+            ))),
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Err(io::Error::other(e.to_string()))),
             Poll::Ready(Some(Ok(cap))) => {
                 let send_now = cap.min(payload.len());
                 let chunk = payload.split_to(send_now);
@@ -296,7 +288,8 @@ pub async fn accept_server_transport_with_xhttp_registry(
                     let n = name.trim();
                     let v = val.trim();
                     if n.eq_ignore_ascii_case("connection")
-                        && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+                        && v.split(',')
+                            .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
                     {
                         has_upgrade_conn = true;
                     } else if n.eq_ignore_ascii_case("upgrade")
@@ -421,9 +414,8 @@ where
         .map_err(|e| ZurvanError::Protocol(format!("H2 server handshake failed: {e}")))?;
     let on_stream = std::sync::Arc::new(on_stream);
     while let Some(req_res) = conn.accept().await {
-        let (req, mut respond) = match req_res {
-            Ok(pair) => pair,
-            Err(_) => break,
+        let Ok((req, mut respond)) = req_res else {
+            break;
         };
         if !expected.is_empty() && !req.uri().path().starts_with(&expected) {
             if let Ok(resp) = http::Response::builder()
@@ -434,17 +426,15 @@ where
             }
             continue;
         }
-        let resp = match http::Response::builder()
+        let Ok(resp) = http::Response::builder()
             .status(http::StatusCode::OK)
             .header("content-type", "application/grpc")
             .body(())
-        {
-            Ok(r) => r,
-            Err(_) => continue,
+        else {
+            continue;
         };
-        let send = match respond.send_response(resp, false) {
-            Ok(s) => s,
-            Err(_) => continue,
+        let Ok(send) = respond.send_response(resp, false) else {
+            continue;
         };
         let recv = req.into_body();
         let proxy_stream: BoxedStream = Box::new(H2ServerProxyStream {

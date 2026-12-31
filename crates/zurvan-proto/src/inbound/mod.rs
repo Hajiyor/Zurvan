@@ -50,7 +50,11 @@ impl AuthStore {
         let Some(expected) = self.users.get(username) else {
             return false;
         };
-        expected.value().as_bytes().ct_eq(password.as_bytes()).into()
+        expected
+            .value()
+            .as_bytes()
+            .ct_eq(password.as_bytes())
+            .into()
     }
 }
 

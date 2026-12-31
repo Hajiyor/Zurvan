@@ -114,8 +114,9 @@ impl Inbound for VlessInbound {
         Box::pin(async move {
             let listener =
                 TcpListenerFactory::new(self.listener_options.clone()).bind_tokio(self.listen)?;
-            let xhttp_registry =
-                zurvan_transport::XhttpSessionRegistry::new(zurvan_transport::XhttpConfig::default());
+            let xhttp_registry = zurvan_transport::XhttpSessionRegistry::new(
+                zurvan_transport::XhttpConfig::default(),
+            );
 
             loop {
                 tokio::select! {
@@ -191,7 +192,10 @@ async fn serve_vless_connection(
         VlessServerSecurity::None => raw_stream,
         VlessServerSecurity::Tls(tls) => Box::new(tls.accept(raw_stream).await?),
         VlessServerSecurity::Reality(reality) => {
-            match reality.handle_connection(raw_stream, cancel.clone()).await? {
+            match reality
+                .handle_connection(raw_stream, cancel.clone())
+                .await?
+            {
                 RealityAcceptOutcome::Authorized(s) => s,
                 RealityAcceptOutcome::FallbackCompleted { .. } => return Ok(()),
             }
@@ -226,9 +230,8 @@ async fn serve_vless_connection(
         .await;
     }
 
-    stream =
-        accept_server_transport_with_xhttp_registry(stream, &transport, Some(xhttp_registry))
-            .await?;
+    stream = accept_server_transport_with_xhttp_registry(stream, &transport, Some(xhttp_registry))
+        .await?;
     serve_vless_stream(
         tag,
         peer,
@@ -358,7 +361,10 @@ impl zurvan_common::PacketConn for VlessUdpInboundConn {
             let len = usize::from(stream.read_u16().await.map_err(ZurvanError::Io)?);
             let mut payload = vec![0_u8; len];
             if len > 0 {
-                stream.read_exact(&mut payload).await.map_err(ZurvanError::Io)?;
+                stream
+                    .read_exact(&mut payload)
+                    .await
+                    .map_err(ZurvanError::Io)?;
             }
             let n = payload.len().min(buf.len());
             buf[..n].copy_from_slice(&payload[..n]);

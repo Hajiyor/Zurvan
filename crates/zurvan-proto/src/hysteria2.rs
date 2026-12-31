@@ -341,9 +341,10 @@ impl Hy2UdpReassembler {
         }
         let mut complete = false;
         {
-            let mut entry = self.in_flight.entry(key).or_insert_with(|| {
-                (frag.frag_count, frag.address.clone(), BTreeMap::new(), now)
-            });
+            let mut entry = self
+                .in_flight
+                .entry(key)
+                .or_insert_with(|| (frag.frag_count, frag.address.clone(), BTreeMap::new(), now));
             if entry.0 != frag.frag_count {
                 return None;
             }
@@ -463,38 +464,134 @@ pub fn encode_h3_settings_stream() -> Vec<u8> {
 
 #[allow(clippy::unreadable_literal)]
 const HPACK_HUFFMAN_CODES: [(u32, u8); 128] = [
-    (0x1ff8, 13), (0x7fffd8, 23), (0xfffffe2, 28), (0xfffffe3, 28),
-    (0xfffffe4, 28), (0xfffffe5, 28), (0xfffffe6, 28), (0xfffffe7, 28),
-    (0xfffffe8, 28), (0xffffea, 24), (0x3ffffffc, 30), (0xfffffe9, 28),
-    (0xfffffea, 28), (0x3ffffffd, 30), (0xfffffeb, 28), (0xfffffec, 28),
-    (0xfffffed, 28), (0xfffffee, 28), (0xfffffef, 28), (0xffffff0, 28),
-    (0xffffff1, 28), (0xffffff2, 28), (0x3ffffffe, 30), (0xffffff3, 28),
-    (0xffffff4, 28), (0xffffff5, 28), (0xffffff6, 28), (0xffffff7, 28),
-    (0xffffff8, 28), (0xffffff9, 28), (0xffffffa, 28), (0xffffffb, 28),
-    (0x14, 6), (0x3f8, 10), (0x3f9, 10), (0xffa, 12),
-    (0x1ff9, 13), (0x15, 6), (0xf8, 8), (0x7fa, 11),
-    (0x3fa, 10), (0x3fb, 10), (0xf9, 8), (0x7fb, 11),
-    (0xfa, 8), (0x16, 6), (0x17, 6), (0x18, 6),
-    (0x0, 5), (0x1, 5), (0x2, 5), (0x19, 6),
-    (0x1a, 6), (0x1b, 6), (0x1c, 6), (0x1d, 6),
-    (0x1e, 6), (0x1f, 6), (0x5c, 7), (0xfb, 8),
-    (0x7ffc, 15), (0x20, 6), (0xffb, 12), (0x3fc, 10),
-    (0x1ffa, 13), (0x21, 6), (0x5d, 7), (0x5e, 7),
-    (0x5f, 7), (0x60, 7), (0x61, 7), (0x62, 7),
-    (0x63, 7), (0x64, 7), (0x65, 7), (0x66, 7),
-    (0x67, 7), (0x68, 7), (0x69, 7), (0x6a, 7),
-    (0x6b, 7), (0x6c, 7), (0x6d, 7), (0x6e, 7),
-    (0x6f, 7), (0x70, 7), (0x71, 7), (0x72, 7),
-    (0xfc, 8), (0x73, 7), (0xfd, 8), (0x1ffb, 13),
-    (0x7fff0, 19), (0x1ffc, 13), (0x3ffc, 14), (0x22, 6),
-    (0x7ffd, 15), (0x3, 5), (0x23, 6), (0x4, 5),
-    (0x24, 6), (0x5, 5), (0x25, 6), (0x26, 6),
-    (0x27, 6), (0x6, 5), (0x74, 7), (0x75, 7),
-    (0x28, 6), (0x29, 6), (0x2a, 6), (0x7, 5),
-    (0x2b, 6), (0x76, 7), (0x2c, 6), (0x8, 5),
-    (0x9, 5), (0x2d, 6), (0x77, 7), (0x78, 7),
-    (0x79, 7), (0x7a, 7), (0x7b, 7), (0x7ffe, 15),
-    (0x7fc, 11), (0x3ffd, 14), (0x1ffd, 13), (0xffffffc, 28),
+    (0x1ff8, 13),
+    (0x7fffd8, 23),
+    (0xfffffe2, 28),
+    (0xfffffe3, 28),
+    (0xfffffe4, 28),
+    (0xfffffe5, 28),
+    (0xfffffe6, 28),
+    (0xfffffe7, 28),
+    (0xfffffe8, 28),
+    (0xffffea, 24),
+    (0x3ffffffc, 30),
+    (0xfffffe9, 28),
+    (0xfffffea, 28),
+    (0x3ffffffd, 30),
+    (0xfffffeb, 28),
+    (0xfffffec, 28),
+    (0xfffffed, 28),
+    (0xfffffee, 28),
+    (0xfffffef, 28),
+    (0xffffff0, 28),
+    (0xffffff1, 28),
+    (0xffffff2, 28),
+    (0x3ffffffe, 30),
+    (0xffffff3, 28),
+    (0xffffff4, 28),
+    (0xffffff5, 28),
+    (0xffffff6, 28),
+    (0xffffff7, 28),
+    (0xffffff8, 28),
+    (0xffffff9, 28),
+    (0xffffffa, 28),
+    (0xffffffb, 28),
+    (0x14, 6),
+    (0x3f8, 10),
+    (0x3f9, 10),
+    (0xffa, 12),
+    (0x1ff9, 13),
+    (0x15, 6),
+    (0xf8, 8),
+    (0x7fa, 11),
+    (0x3fa, 10),
+    (0x3fb, 10),
+    (0xf9, 8),
+    (0x7fb, 11),
+    (0xfa, 8),
+    (0x16, 6),
+    (0x17, 6),
+    (0x18, 6),
+    (0x0, 5),
+    (0x1, 5),
+    (0x2, 5),
+    (0x19, 6),
+    (0x1a, 6),
+    (0x1b, 6),
+    (0x1c, 6),
+    (0x1d, 6),
+    (0x1e, 6),
+    (0x1f, 6),
+    (0x5c, 7),
+    (0xfb, 8),
+    (0x7ffc, 15),
+    (0x20, 6),
+    (0xffb, 12),
+    (0x3fc, 10),
+    (0x1ffa, 13),
+    (0x21, 6),
+    (0x5d, 7),
+    (0x5e, 7),
+    (0x5f, 7),
+    (0x60, 7),
+    (0x61, 7),
+    (0x62, 7),
+    (0x63, 7),
+    (0x64, 7),
+    (0x65, 7),
+    (0x66, 7),
+    (0x67, 7),
+    (0x68, 7),
+    (0x69, 7),
+    (0x6a, 7),
+    (0x6b, 7),
+    (0x6c, 7),
+    (0x6d, 7),
+    (0x6e, 7),
+    (0x6f, 7),
+    (0x70, 7),
+    (0x71, 7),
+    (0x72, 7),
+    (0xfc, 8),
+    (0x73, 7),
+    (0xfd, 8),
+    (0x1ffb, 13),
+    (0x7fff0, 19),
+    (0x1ffc, 13),
+    (0x3ffc, 14),
+    (0x22, 6),
+    (0x7ffd, 15),
+    (0x3, 5),
+    (0x23, 6),
+    (0x4, 5),
+    (0x24, 6),
+    (0x5, 5),
+    (0x25, 6),
+    (0x26, 6),
+    (0x27, 6),
+    (0x6, 5),
+    (0x74, 7),
+    (0x75, 7),
+    (0x28, 6),
+    (0x29, 6),
+    (0x2a, 6),
+    (0x7, 5),
+    (0x2b, 6),
+    (0x76, 7),
+    (0x2c, 6),
+    (0x8, 5),
+    (0x9, 5),
+    (0x2d, 6),
+    (0x77, 7),
+    (0x78, 7),
+    (0x79, 7),
+    (0x7a, 7),
+    (0x7b, 7),
+    (0x7ffe, 15),
+    (0x7fc, 11),
+    (0x3ffd, 14),
+    (0x1ffd, 13),
+    (0xffffffc, 28),
 ];
 
 fn decode_hpack_huffman_ascii(src: &[u8]) -> Option<Vec<u8>> {
@@ -633,8 +730,7 @@ fn decode_qpack_header_value(frame: &[u8], target_name: &str) -> Option<String> 
             pos += n1;
             let (val, n2) = decode_qpack_string(block.get(pos..)?, 7)?;
             pos += n2;
-            if target_name.eq_ignore_ascii_case(":status")
-                && matches!(name_idx, 24..=28 | 63..=71)
+            if target_name.eq_ignore_ascii_case(":status") && matches!(name_idx, 24..=28 | 63..=71)
             {
                 return Some(val);
             }
@@ -733,7 +829,10 @@ fn parse_hy2_address(s: &str) -> Result<zurvan_common::Address> {
     if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
         Ok(zurvan_common::Address::from_ip(ip, port))
     } else {
-        Ok(zurvan_common::Address::from_domain(host_clean.to_owned(), port))
+        Ok(zurvan_common::Address::from_domain(
+            host_clean.to_owned(),
+            port,
+        ))
     }
 }
 
@@ -760,10 +859,8 @@ impl Hy2UdpPacketConn {
         rx: Hy2UdpRx,
         udp_sessions: std::sync::Arc<DashMap<u32, Hy2UdpTx>>,
     ) -> Self {
-        let local_addr = std::net::SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            0,
-        );
+        let local_addr =
+            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
         Self {
             conn,
             session_id,
@@ -801,13 +898,8 @@ impl zurvan_common::PacketConn for Hy2UdpPacketConn {
         Box::pin(async move {
             let max_dgram = self.conn.max_datagram_size().unwrap_or(1200);
             let pkt_id = self.next_packet_id.fetch_add(1, Ordering::Relaxed);
-            let frags = fragment_hy2_udp(
-                self.session_id,
-                pkt_id,
-                &target.to_string(),
-                buf,
-                max_dgram,
-            )?;
+            let frags =
+                fragment_hy2_udp(self.session_id, pkt_id, &target.to_string(), buf, max_dgram)?;
             for frag in frags {
                 self.conn
                     .send_datagram(frag)
@@ -936,11 +1028,7 @@ impl Hysteria2Outbound {
             .open_bi()
             .await
             .map_err(|e| ZurvanError::Protocol(format!("Hysteria2 open_bi auth: {e}")))?;
-        let rx_bps = self
-            .config
-            .down_mbps
-            .unwrap_or(0)
-            .saturating_mul(125_000);
+        let rx_bps = self.config.down_mbps.unwrap_or(0).saturating_mul(125_000);
         let auth_req = encode_hy2_h3_auth_request(&self.config.password, rx_bps);
         auth_send
             .write_all(&auth_req)
@@ -948,16 +1036,14 @@ impl Hysteria2Outbound {
             .map_err(|e| ZurvanError::Protocol(format!("Hysteria2 write auth: {e}")))?;
         let _ = auth_send.finish();
 
-        let auth_resp = tokio::time::timeout(
-            self.config.connect_timeout,
-            auth_recv.read_to_end(8192),
-        )
-        .await
-        .map_err(|_| ZurvanError::Timeout {
-            operation: "hysteria2 auth response",
-            duration: self.config.connect_timeout,
-        })?
-        .map_err(|e| ZurvanError::Protocol(format!("Hysteria2 read auth response: {e}")))?;
+        let auth_resp =
+            tokio::time::timeout(self.config.connect_timeout, auth_recv.read_to_end(8192))
+                .await
+                .map_err(|_| ZurvanError::Timeout {
+                    operation: "hysteria2 auth response",
+                    duration: self.config.connect_timeout,
+                })?
+                .map_err(|e| ZurvanError::Protocol(format!("Hysteria2 read auth response: {e}")))?;
         verify_hy2_h3_auth_response(&auth_resp)?;
 
         let udp_sessions: std::sync::Arc<DashMap<u32, Hy2UdpTx>> =
@@ -1002,10 +1088,9 @@ impl Hysteria2Outbound {
 
     async fn invalidate_session(&self, failed: &std::sync::Arc<Hy2Session>) {
         let mut guard = self.session.lock().await;
-        if guard
-            .as_ref()
-            .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, failed) || cur.conn.close_reason().is_some())
-        {
+        if guard.as_ref().is_some_and(|cur| {
+            std::sync::Arc::ptr_eq(cur, failed) || cur.conn.close_reason().is_some()
+        }) {
             *guard = None;
         }
     }

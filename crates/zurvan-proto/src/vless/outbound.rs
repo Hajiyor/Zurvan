@@ -186,10 +186,7 @@ impl VlessOutbound {
     }
 
     #[must_use]
-    pub fn with_dialer(
-        mut self,
-        dialer: std::sync::Arc<dyn zurvan_common::Dialer>,
-    ) -> Self {
+    pub fn with_dialer(mut self, dialer: std::sync::Arc<dyn zurvan_common::Dialer>) -> Self {
         self.dialer = Some(dialer);
         self
     }
@@ -220,32 +217,32 @@ impl VlessOutbound {
             tcp
         };
 
-        let (secured, tls_bypass): (BoxedStream, Option<TlsDirectBypass>) = match &self.config.security
-        {
-            VlessSecurity::None => (base_io, None),
-            VlessSecurity::Tls { server_name, .. } => {
-                let client = self
-                    .utls_client
-                    .as_ref()
-                    .ok_or_else(|| ZurvanError::Other("missing uTLS client".to_owned()))?;
-                let sni = if server_name.is_empty() {
-                    self.config.server.as_str()
-                } else {
-                    server_name.as_str()
-                };
-                let utls_stream = client.connect(base_io, sni).await?;
-                let bypass = utls_stream.direct_bypass();
-                (Box::new(utls_stream), Some(bypass))
-            }
-            VlessSecurity::Reality { .. } => {
-                let client = self
-                    .reality_client
-                    .as_ref()
-                    .ok_or_else(|| ZurvanError::Other("missing REALITY client".to_owned()))?;
-                let (stream, bypass) = client.connect_with_bypass(base_io).await?;
-                (stream, Some(bypass))
-            }
-        };
+        let (secured, tls_bypass): (BoxedStream, Option<TlsDirectBypass>) =
+            match &self.config.security {
+                VlessSecurity::None => (base_io, None),
+                VlessSecurity::Tls { server_name, .. } => {
+                    let client = self
+                        .utls_client
+                        .as_ref()
+                        .ok_or_else(|| ZurvanError::Other("missing uTLS client".to_owned()))?;
+                    let sni = if server_name.is_empty() {
+                        self.config.server.as_str()
+                    } else {
+                        server_name.as_str()
+                    };
+                    let utls_stream = client.connect(base_io, sni).await?;
+                    let bypass = utls_stream.direct_bypass();
+                    (Box::new(utls_stream), Some(bypass))
+                }
+                VlessSecurity::Reality { .. } => {
+                    let client = self
+                        .reality_client
+                        .as_ref()
+                        .ok_or_else(|| ZurvanError::Other("missing REALITY client".to_owned()))?;
+                    let (stream, bypass) = client.connect_with_bypass(base_io).await?;
+                    (stream, Some(bypass))
+                }
+            };
         let t_tls = t0.map_or(Duration::ZERO, |t| t.elapsed());
 
         let transport_stream: BoxedStream = match &self.config.transport {

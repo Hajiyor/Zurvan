@@ -52,10 +52,10 @@ pub use inbound::{
     Socks5Inbound,
 };
 pub use masque::{
-    CAPSULE_ADDRESS_ASSIGN, CAPSULE_ADDRESS_REQUEST, CAPSULE_DATAGRAM,
-    CAPSULE_ROUTE_ADVERTISEMENT, MasqueCapsule, MasqueInbound, MasqueInboundConfig,
-    MasqueOutbound, MasqueOutboundConfig, decode_http3_ip_datagram, decode_masque_capsule,
-    decode_quic_varint, encode_http3_ip_datagram, encode_masque_capsule, encode_quic_varint,
+    CAPSULE_ADDRESS_ASSIGN, CAPSULE_ADDRESS_REQUEST, CAPSULE_DATAGRAM, CAPSULE_ROUTE_ADVERTISEMENT,
+    MasqueCapsule, MasqueInbound, MasqueInboundConfig, MasqueOutbound, MasqueOutboundConfig,
+    decode_http3_ip_datagram, decode_masque_capsule, decode_quic_varint, encode_http3_ip_datagram,
+    encode_masque_capsule, encode_quic_varint,
 };
 pub use mieru::{
     MieruInbound, MieruInboundConfig, MieruOutbound, MieruOutboundConfig, MieruStream,
@@ -75,8 +75,8 @@ pub use proxy_outbound::{
 };
 pub use redirect::{RedirectInbound, RedirectInboundConfig};
 pub use reverse::{
-    REVERSE_MAGIC, ReverseBridgeConfig, ReversePortal, ReversePortalConfig,
-    read_reverse_handshake, run_reverse_bridge_loop, write_reverse_handshake,
+    REVERSE_MAGIC, ReverseBridgeConfig, ReversePortal, ReversePortalConfig, read_reverse_handshake,
+    run_reverse_bridge_loop, write_reverse_handshake,
 };
 pub use server_inbounds::{
     AnyTlsInbound, Hysteria2Inbound, ShadowsocksInbound, TuicInbound, VmessInbound,
@@ -161,14 +161,14 @@ pub async fn dial_tcp_or_detour(
             })?
     } else {
         let tcp = zurvan_net::connect_tcp_host(host, port, timeout).await?;
-        let mut stream: zurvan_common::BoxedStream =
-            if let Some(dm) = zurvan_net::default_dial_mode()
-                && !dm.is_empty()
-            {
-                Box::new(zurvan_net::DialModeStream::new(tcp, &dm))
-            } else {
-                Box::new(tcp)
-            };
+        let mut stream: zurvan_common::BoxedStream = if let Some(dm) =
+            zurvan_net::default_dial_mode()
+            && !dm.is_empty()
+        {
+            Box::new(zurvan_net::DialModeStream::new(tcp, &dm))
+        } else {
+            Box::new(tcp)
+        };
         let fm = zurvan_transport::default_tcp_finalmask();
         if !fm.is_empty() {
             stream = zurvan_transport::wrap_tcp_finalmask(stream, &fm);

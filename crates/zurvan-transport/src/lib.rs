@@ -15,9 +15,9 @@ pub mod xhttp;
 
 pub use finalmask::{
     BorrowStream, FinalmaskFragmentStream, FragmentPackets, HeaderCustomMask, MergeStream,
-    QuicFinalmaskParams, SudokuMask, TcpBorrowConfig, TcpFinalmaskFragmentConfig,
-    TcpFinalmaskStep, TcpMergeConfig, default_tcp_finalmask, parse_ff_preset, parse_hex_bytes,
-    parse_range_u64, parse_range_usize, set_default_tcp_finalmask, wrap_tcp_finalmask,
+    QuicFinalmaskParams, SudokuMask, TcpBorrowConfig, TcpFinalmaskFragmentConfig, TcpFinalmaskStep,
+    TcpMergeConfig, default_tcp_finalmask, parse_ff_preset, parse_hex_bytes, parse_range_u64,
+    parse_range_usize, set_default_tcp_finalmask, wrap_tcp_finalmask,
 };
 pub use grpc::{
     GrpcH2Stream, decode_grpc_gun_frame, encode_grpc_gun_frame, encode_grpc_gun_frame_gzip,
@@ -282,7 +282,11 @@ mod tests {
     #[tokio::test]
     async fn xhttp_packet_up_stream_up_and_xmux_roundtrip() {
         let pad = AdaptivePaddingProfile::default();
-        for mode in [XhttpMode::PacketUp, XhttpMode::StreamUp, XhttpMode::StreamOne] {
+        for mode in [
+            XhttpMode::PacketUp,
+            XhttpMode::StreamUp,
+            XhttpMode::StreamOne,
+        ] {
             let (c_io, s_io) = tokio::io::duplex(64 * 1024);
             let srv = tokio::spawn(async move {
                 let mut stream = accept_xhttp_h2(s_io, "/xhttp").await.unwrap();
@@ -291,16 +295,10 @@ mod tests {
                 stream.write_all(&buf).await.unwrap();
                 stream.shutdown().await.unwrap();
             });
-            let mut cli = XhttpH2Stream::connect_mode(
-                c_io,
-                "cdn.example",
-                "/xhttp",
-                mode,
-                &pad,
-                Some(4096),
-            )
-            .await
-            .unwrap();
+            let mut cli =
+                XhttpH2Stream::connect_mode(c_io, "cdn.example", "/xhttp", mode, &pad, Some(4096))
+                    .await
+                    .unwrap();
             cli.write_all(b"hello-xhttp-split-01").await.unwrap();
             let mut echo = [0_u8; 20];
             cli.read_exact(&mut echo).await.unwrap();

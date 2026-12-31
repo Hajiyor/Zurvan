@@ -201,7 +201,7 @@ pub fn encode_upstream_frame(
             let mut out = Vec::with_capacity(1 + NOIZ_NONCE_LEN + plain.len());
             out.push(NOIZ_MAGIC);
             out.extend_from_slice(&nonce);
-            for (b, k) in plain.into_iter().zip(ks.into_iter()) {
+            for (b, k) in plain.into_iter().zip(ks) {
                 out.push(b ^ k);
             }
             Ok(out)
@@ -218,7 +218,7 @@ pub fn decode_upstream_frame(
         && raw.len() >= 1 + NOIZ_NONCE_LEN + 10
         && raw[0] == NOIZ_MAGIC
     {
-        let nonce = &raw[1..1 + NOIZ_NONCE_LEN];
+        let nonce = &raw[1..=NOIZ_NONCE_LEN];
         let body = &raw[1 + NOIZ_NONCE_LEN..];
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"zurvan-noizdns-v1");
@@ -227,7 +227,7 @@ pub fn decode_upstream_frame(
         let mut ks = vec![0_u8; body.len()];
         xof.fill(&mut ks);
         let mut plain = Vec::with_capacity(body.len());
-        for (&b, k) in body.iter().zip(ks.into_iter()) {
+        for (&b, k) in body.iter().zip(ks) {
             plain.push(b ^ k);
         }
         if plain.len() < 10 {
@@ -632,11 +632,8 @@ impl DnsttServer {
 
         // Briefly wait for KCP ACK / Noise / backend response so it piggybacks on this DNS reply.
         if had_upstream && session.down_queue.lock().await.is_empty() {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(25),
-                session.down_notify.notified(),
-            )
-            .await;
+            let _ = tokio::time::timeout(Duration::from_millis(25), session.down_notify.notified())
+                .await;
         }
 
         let mut to_send = Vec::new();

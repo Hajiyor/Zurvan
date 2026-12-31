@@ -88,7 +88,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncRead
             let newly_read = &buf.filled()[before..];
             if !newly_read.is_empty()
                 && this.server_rx_buf.len() < 4096
-                && this.server_random.lock().ok().is_some_and(|g| g.is_none())
+                && this.server_random.lock().is_ok_and(|g| g.is_none())
             {
                 let space = 4096 - this.server_rx_buf.len();
                 this.server_rx_buf
@@ -114,7 +114,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         while !this.pending_write.is_empty() {
-            let n = std::task::ready!(Pin::new(&mut this.inner).poll_write(cx, &this.pending_write))?;
+            let n =
+                std::task::ready!(Pin::new(&mut this.inner).poll_write(cx, &this.pending_write))?;
             if n == 0 {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::WriteZero,
@@ -123,7 +124,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite
             }
             let _ = this.pending_write.split_to(n);
         }
-        if !this.client_hello_done && buf.len() >= 44 && buf[0] == TLS_RECORD_HANDSHAKE && buf[5] == 0x01 {
+        if !this.client_hello_done
+            && buf.len() >= 44
+            && buf[0] == TLS_RECORD_HANDSHAKE
+            && buf[5] == 0x01
+        {
             this.client_hello_done = true;
             if let Ok(patched) = inject_shadowtls_client_hello_session_id(buf, &this.password) {
                 this.pending_write.extend_from_slice(&patched);
@@ -145,7 +150,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         while !this.pending_write.is_empty() {
-            let n = std::task::ready!(Pin::new(&mut this.inner).poll_write(cx, &this.pending_write))?;
+            let n =
+                std::task::ready!(Pin::new(&mut this.inner).poll_write(cx, &this.pending_write))?;
             if n == 0 {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::WriteZero,
@@ -421,10 +427,7 @@ impl ShadowTlsOutbound {
     }
 
     #[must_use]
-    pub fn with_dialer(
-        mut self,
-        dialer: std::sync::Arc<dyn zurvan_common::Dialer>,
-    ) -> Self {
+    pub fn with_dialer(mut self, dialer: std::sync::Arc<dyn zurvan_common::Dialer>) -> Self {
         self.dialer = Some(dialer);
         self
     }

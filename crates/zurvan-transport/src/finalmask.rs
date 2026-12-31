@@ -1155,7 +1155,9 @@ impl SudokuMask {
     fn decode_at(&self, data: &[u8], offset: usize) -> Result<Vec<u8>> {
         if self.ascii_bias {
             if !data.len().is_multiple_of(2) {
-                return Err(ZurvanError::Protocol("sudoku masked payload odd length".into()));
+                return Err(ZurvanError::Protocol(
+                    "sudoku masked payload odd length".into(),
+                ));
             }
             let mut out = Vec::with_capacity(data.len() / 2);
             for (i, pair) in data.as_chunks::<2>().0.iter().enumerate() {

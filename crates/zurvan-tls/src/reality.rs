@@ -300,7 +300,7 @@ impl RealityServer {
         // anything other than [1, 8, 24] silently sends legitimate users to the fallback
         // target. Authentication is already enforced by AEAD decryption, timestamp window,
         // constant-time short_id matching, and replay filtering.
-        let _client_version = payload.version;
+        let _ = payload.version;
 
         let now = unix_now_secs();
         let diff = now.abs_diff(u64::from(payload.timestamp));
@@ -353,8 +353,8 @@ impl RealityClient {
         &self,
         stream: S,
     ) -> Result<(BoxedStream, TlsDirectBypass)> {
-        let utls = UtlsClient::new(UtlsClientOptions::default())
-            .with_fingerprint(self.config.fingerprint);
+        let utls =
+            UtlsClient::new(UtlsClientOptions::default()).with_fingerprint(self.config.fingerprint);
         let fut = utls.connect_reality(
             stream,
             &self.config.server_name,
@@ -414,7 +414,6 @@ impl AsyncWrite for PrefixedRealityStream {
 
 impl ProxyStream for PrefixedRealityStream {}
 
-
 #[derive(Debug)]
 struct RealityEd25519SigningKey(Arc<dyn rustls::sign::SigningKey>);
 
@@ -434,7 +433,10 @@ impl rustls::sign::SigningKey for RealityEd25519SigningKey {
     }
 }
 
-fn build_reality_ed25519_certified_key(sni: &str, auth_key: &[u8; 32]) -> Result<Arc<CertifiedKey>> {
+fn build_reality_ed25519_certified_key(
+    sni: &str,
+    auth_key: &[u8; 32],
+) -> Result<Arc<CertifiedKey>> {
     let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)
         .map_err(|e| ZurvanError::Protocol(format!("Ed25519 keygen failed: {e}")))?;
     let params = rcgen::CertificateParams::new(vec![sni.to_owned()])
@@ -443,7 +445,8 @@ fn build_reality_ed25519_certified_key(sni: &str, auth_key: &[u8; 32]) -> Result
         .self_signed(&kp)
         .map_err(|e| ZurvanError::Protocol(format!("REALITY cert sign failed: {e}")))?;
     let mut cert_der = cert.der().to_vec();
-    if cert_der.len() < 67 || cert_der[cert_der.len() - 67..cert_der.len() - 64] != [0x03, 0x41, 0x00]
+    if cert_der.len() < 67
+        || cert_der[cert_der.len() - 67..cert_der.len() - 64] != [0x03, 0x41, 0x00]
     {
         return Err(ZurvanError::Protocol(
             "unexpected Ed25519 X.509 DER signature layout".to_owned(),
@@ -657,7 +660,7 @@ mod reality_version_compat_tests {
         ]);
         hs.extend_from_slice(&body);
 
-        let shared = client_kp.diffie_hellman(&server_kp.public_bytes());
+        let shared = client_kp.diffie_hellman(server_kp.public_bytes());
         let auth_key = derive_reality_auth_key(&shared, &random).expect("auth key");
         let payload = RealityAuthPayload {
             version: [25, 1, 30], // modern Xray client version (not 1.8.24)

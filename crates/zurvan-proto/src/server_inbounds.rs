@@ -10,19 +10,15 @@ use zurvan_common::{
 use zurvan_tls::{SniCertResolver, TlsServer};
 use zurvan_transport::{QuicBiStream, QuicCongestionControl, QuicOptions, bind_quic_server};
 
-use crate::anytls::{
-    AnyTlsCommand, AnyTlsPaddingScheme, AnyTlsStream, read_anytls_frame,
-};
+use crate::anytls::{AnyTlsCommand, AnyTlsPaddingScheme, AnyTlsStream, read_anytls_frame};
 use crate::hysteria2::{
     Hy2UdpReassembler, decode_hy2_udp_fragment, encode_h3_settings_stream,
-    encode_hy2_h3_auth_response, extract_hy2_auth_password, fragment_hy2_udp,
-    read_hy2_tcp_request, write_hy2_tcp_response,
+    encode_hy2_h3_auth_response, extract_hy2_auth_password, fragment_hy2_udp, read_hy2_tcp_request,
+    write_hy2_tcp_response,
 };
 use crate::inbound::SessionHandler;
 use crate::server_transport::{ServerTransport, accept_server_transport_with_xhttp_registry};
-use crate::ss_outbound::{
-    ShadowsocksMethod, ShadowsocksTcpStream, evp_bytes_to_key,
-};
+use crate::ss_outbound::{ShadowsocksMethod, ShadowsocksTcpStream, evp_bytes_to_key};
 use crate::ss2022::decode_psk;
 use crate::tuic::{
     TUIC_V5_VERSION, TuicPacket, TuicUdpAssocTable, TuicUdpReassembler, decode_tuic_connect,
@@ -354,11 +350,12 @@ impl zurvan_common::PacketConn for Hy2InboundUdpConn {
                 .next_pkt_id
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let max_dgram = self.conn.max_datagram_size().unwrap_or(1200);
-            let frags = fragment_hy2_udp(self.session_id, pkt_id, &target.to_string(), buf, max_dgram)?;
+            let frags =
+                fragment_hy2_udp(self.session_id, pkt_id, &target.to_string(), buf, max_dgram)?;
             for frag in frags {
-                self.conn
-                    .send_datagram(frag)
-                    .map_err(|e| ZurvanError::Protocol(format!("Hysteria2 inbound UDP send: {e}")))?;
+                self.conn.send_datagram(frag).map_err(|e| {
+                    ZurvanError::Protocol(format!("Hysteria2 inbound UDP send: {e}"))
+                })?;
             }
             Ok(buf.len())
         })
@@ -1097,8 +1094,9 @@ impl Inbound for VmessInbound {
                 transport = ?self.transport,
                 "VMess AEAD inbound listening"
             );
-            let xhttp_registry =
-                zurvan_transport::XhttpSessionRegistry::new(zurvan_transport::XhttpConfig::default());
+            let xhttp_registry = zurvan_transport::XhttpSessionRegistry::new(
+                zurvan_transport::XhttpConfig::default(),
+            );
             loop {
                 tokio::select! {
                     biased;

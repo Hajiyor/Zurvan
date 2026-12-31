@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf};
+use tokio::io::{
+    AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf,
+};
 use tokio::sync::Mutex;
 use zurvan_common::{
     Address, BoxFuture, BoxedPacketConn, BoxedStream, Dialer, Outbound, PacketConn, ProxyStream,
@@ -34,7 +36,9 @@ pub fn encode_openvpn_data_v2(key_id: u8, peer_id: u32, payload: &[u8]) -> Vec<u
 
 pub fn decode_openvpn_data_v2(pkt: &[u8]) -> Result<(u8, u32, &[u8])> {
     if pkt.len() < 4 {
-        return Err(ZurvanError::Protocol("OpenVPN DATA_V2 packet too short".into()));
+        return Err(ZurvanError::Protocol(
+            "OpenVPN DATA_V2 packet too short".into(),
+        ));
     }
     let opcode = pkt[0] >> 3;
     if opcode != OPENVPN_P_DATA_V2 {
@@ -341,13 +345,17 @@ impl OpenConnectOutbound {
                 break;
             }
             if head.len() > 8192 {
-                return Err(ZurvanError::Protocol("OpenConnect CSTP response too large".into()));
+                return Err(ZurvanError::Protocol(
+                    "OpenConnect CSTP response too large".into(),
+                ));
             }
         }
         let head_str = String::from_utf8_lossy(&head);
         if !head_str.contains(" 200 ") {
             let first = head_str.lines().next().unwrap_or("unknown");
-            return Err(ZurvanError::Protocol(format!("OpenConnect CSTP rejected: {first}")));
+            return Err(ZurvanError::Protocol(format!(
+                "OpenConnect CSTP rejected: {first}"
+            )));
         }
         let assigned_ip = head_str
             .lines()

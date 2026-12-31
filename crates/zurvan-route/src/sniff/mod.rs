@@ -275,11 +275,7 @@ pub async fn sniff_stream<S: ProxyStream>(
     }
 
     buf.truncate(filled);
-    let final_res = if filled > 0 {
-        sniff_tcp(&buf)
-    } else {
-        None
-    };
+    let final_res = if filled > 0 { sniff_tcp(&buf) } else { None };
 
     Ok((
         final_res,

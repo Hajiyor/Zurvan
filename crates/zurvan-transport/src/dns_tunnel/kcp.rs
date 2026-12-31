@@ -15,12 +15,12 @@ const KCP_OVERHEAD: usize = 24;
 
 #[inline]
 const fn seq_lt(a: u32, b: u32) -> bool {
-    (a.wrapping_sub(b) as i32) < 0
+    a.wrapping_sub(b).cast_signed() < 0
 }
 
 #[inline]
 const fn seq_ge(a: u32, b: u32) -> bool {
-    (a.wrapping_sub(b) as i32) >= 0
+    a.wrapping_sub(b).cast_signed() >= 0
 }
 
 #[derive(Debug, Clone, Copy)]

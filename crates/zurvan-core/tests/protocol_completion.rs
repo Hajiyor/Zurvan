@@ -106,7 +106,10 @@ async fn phase1_detour_dialer_and_tun_permission_error_message() {
 #[test]
 fn phase2_hysteria2_http3_auth_request_and_response_verification() {
     let req = encode_hy2_h3_auth_request("super-secret-pass", 12_500_000);
-    assert!(req.windows(b"super-secret-pass".len()).any(|w| w == b"super-secret-pass"));
+    assert!(
+        req.windows(b"super-secret-pass".len())
+            .any(|w| w == b"super-secret-pass")
+    );
     assert!(req.windows(b"/auth".len()).any(|w| w == b"/auth"));
 
     let ok_resp = encode_hy2_h3_auth_response(233, true, 12_500_000);
@@ -184,8 +187,12 @@ async fn phase3_anytls_framed_stream_udp_and_shadowtls_v3_handshake() {
     fake_ch[5] = 0x01;
     fake_ch[43] = 32;
     let patched = inject_shadowtls_client_hello_session_id(&fake_ch, "stls-pw").unwrap();
-    assert!(verify_shadowtls_client_hello_session_id(&patched, "stls-pw"));
-    assert!(!verify_shadowtls_client_hello_session_id(&patched, "wrong-pw"));
+    assert!(verify_shadowtls_client_hello_session_id(
+        &patched, "stls-pw"
+    ));
+    assert!(!verify_shadowtls_client_hello_session_id(
+        &patched, "wrong-pw"
+    ));
 
     let mut fake_server_hello = vec![0_u8; 64];
     fake_server_hello[0] = 0x16;
@@ -198,7 +205,10 @@ async fn phase3_anytls_framed_stream_udp_and_shadowtls_v3_handshake() {
     let hmac = ShadowTlsHmac::new("stls-pw", &server_rand);
     let mut s_cli = ShadowTlsStream::new(stls_a, hmac.clone());
     let mut s_srv = ShadowTlsStream::new(stls_b, hmac);
-    s_cli.write_all(b"verified-shadowtls-payload").await.unwrap();
+    s_cli
+        .write_all(b"verified-shadowtls-payload")
+        .await
+        .unwrap();
     s_cli.flush().await.unwrap();
     let mut out = [0_u8; 26];
     s_srv.read_exact(&mut out).await.unwrap();

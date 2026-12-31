@@ -298,7 +298,8 @@ mod linux_impl {
                     Ok(written) => {
                         in_pipe -= written;
                         total = total.saturating_add(written as u64);
-                        pending_guard.pending = pending_guard.pending.saturating_add(written as u64);
+                        pending_guard.pending =
+                            pending_guard.pending.saturating_add(written as u64);
                         if pending_guard.pending >= COUNTER_FLUSH_BYTES {
                             flush_counter(counters, is_up, &mut pending_guard.pending);
                         }

@@ -427,10 +427,8 @@ impl TuicUdpPacketConn {
         rx: TuicUdpRx,
         udp_sessions: std::sync::Arc<DashMap<u16, TuicUdpTx>>,
     ) -> Self {
-        let local_addr = std::net::SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            0,
-        );
+        let local_addr =
+            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
         Self {
             conn,
             assoc_id,
@@ -664,10 +662,9 @@ impl TuicOutbound {
 
     async fn invalidate_session(&self, failed: &std::sync::Arc<TuicSession>) {
         let mut guard = self.session.lock().await;
-        if guard
-            .as_ref()
-            .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, failed) || cur.conn.close_reason().is_some())
-        {
+        if guard.as_ref().is_some_and(|cur| {
+            std::sync::Arc::ptr_eq(cur, failed) || cur.conn.close_reason().is_some()
+        }) {
             *guard = None;
         }
     }

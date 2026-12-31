@@ -177,7 +177,9 @@ fn parse_https_url(rest: &str, default_port: u16) -> Result<(String, u16, String
 
 async fn exchange_udp(addr: SocketAddr, query: &[u8], timeout: Duration) -> Result<Vec<u8>> {
     if query.len() < 2 {
-        return Err(ZurvanError::Protocol("DNS query shorter than 2 bytes".into()));
+        return Err(ZurvanError::Protocol(
+            "DNS query shorter than 2 bytes".into(),
+        ));
     }
     let expected_tx = [query[0], query[1]];
     let bind_addr = if addr.is_ipv6() {
@@ -346,7 +348,9 @@ fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>> {
             return Err(ZurvanError::Protocol("truncated chunked DoH data".into()));
         }
         if out.len().saturating_add(size) > 128 * 1024 {
-            return Err(ZurvanError::Protocol("DoH chunked body exceeds 128 KiB".into()));
+            return Err(ZurvanError::Protocol(
+                "DoH chunked body exceeds 128 KiB".into(),
+            ));
         }
         out.extend_from_slice(&data[..size]);
         data = &data[size + 2..];
@@ -371,9 +375,13 @@ fn push_quic_varint(out: &mut Vec<u8>, value: u64) {
 async fn read_quic_varint(recv: &mut quinn::RecvStream) -> Result<Option<u64>> {
     let mut first = [0_u8; 1];
     match recv.read(&mut first).await {
-        Ok(None) | Ok(Some(0)) => return Ok(None),
+        Ok(None | Some(0)) => return Ok(None),
         Ok(Some(_)) => {}
-        Err(e) => return Err(ZurvanError::Protocol(format!("DoH3 varint read error: {e}"))),
+        Err(e) => {
+            return Err(ZurvanError::Protocol(format!(
+                "DoH3 varint read error: {e}"
+            )));
+        }
     }
     let tag = first[0] >> 6;
     let total = 1_usize << tag;
@@ -528,16 +536,16 @@ async fn exchange_doh3(
             match frame_type {
                 0x00 => {
                     if dns_resp.len().saturating_add(payload.len()) > 128 * 1024 {
-                        return Err(ZurvanError::Protocol("DoH3 response exceeds 128 KiB".into()));
+                        return Err(ZurvanError::Protocol(
+                            "DoH3 response exceeds 128 KiB".into(),
+                        ));
                     }
                     dns_resp.extend_from_slice(&payload);
                 }
-                0x01 => {
-                    if h3_headers_status_is_error(&payload) {
-                        return Err(ZurvanError::Protocol(
-                            "DoH3 server returned non-2xx status".into(),
-                        ));
-                    }
+                0x01 if h3_headers_status_is_error(&payload) => {
+                    return Err(ZurvanError::Protocol(
+                        "DoH3 server returned non-2xx status".into(),
+                    ));
                 }
                 _ => {}
             }

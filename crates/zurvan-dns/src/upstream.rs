@@ -528,7 +528,9 @@ fn parse_h3_doh_response(raw: &[u8]) -> Result<Vec<u8>> {
         };
         pos += c1;
         let Some((frame_len, c2)) = decode_quic_varint(&raw[pos..]) else {
-            return Err(ZurvanError::Protocol("truncated H3 frame length".to_owned()));
+            return Err(ZurvanError::Protocol(
+                "truncated H3 frame length".to_owned(),
+            ));
         };
         pos += c2;
         let frame_len = usize::try_from(frame_len)
@@ -537,7 +539,9 @@ fn parse_h3_doh_response(raw: &[u8]) -> Result<Vec<u8>> {
             .checked_add(frame_len)
             .ok_or_else(|| ZurvanError::Protocol("H3 frame bounds overflow".to_owned()))?;
         if end > raw.len() {
-            return Err(ZurvanError::Protocol("truncated H3 frame payload".to_owned()));
+            return Err(ZurvanError::Protocol(
+                "truncated H3 frame payload".to_owned(),
+            ));
         }
         let payload = &raw[pos..end];
         pos = end;
@@ -550,11 +554,12 @@ fn parse_h3_doh_response(raw: &[u8]) -> Result<Vec<u8>> {
                     // 24=103, 25=200, 26=304(0xDA), 27=404(0xDB), 28=503(0xDC);
                     // extended 0xFF + cont: 63=100, 64=204, 65=206, 66=302, 67=400, 68=403, 69=421, 70=425, 71=500
                     let non_2xx = matches!(b, 0xD8 | 0xDA..=0xDC)
-                        || (b == 0xFF && payload.get(3).is_some_and(|&c| c == 0 || matches!(c, 3..=8)));
+                        || (b == 0xFF
+                            && payload
+                                .get(3)
+                                .is_some_and(|&c| c == 0 || matches!(c, 3..=8)));
                     if non_2xx {
-                        return Err(ZurvanError::Protocol(
-                            "DoH3 HTTP non-2xx status".to_owned(),
-                        ));
+                        return Err(ZurvanError::Protocol("DoH3 HTTP non-2xx status".to_owned()));
                     }
                 }
                 saw_headers = true;

@@ -192,8 +192,7 @@ fn read_ip_set_into(cur: &mut Cursor<'_>, out: &mut Vec<IpNet>) -> Result<()> {
                     from_bytes[2],
                     from_bytes[3],
                 ]);
-                let hi =
-                    u32::from_be_bytes([to_bytes[0], to_bytes[1], to_bytes[2], to_bytes[3]]);
+                let hi = u32::from_be_bytes([to_bytes[0], to_bytes[1], to_bytes[2], to_bytes[3]]);
                 push_v4_range_as_cidrs(out, lo, hi);
             }
             (16, 16) => {
@@ -216,7 +215,11 @@ fn push_v4_range_as_cidrs(out: &mut Vec<IpNet>, mut start: u32, end: u32) {
         return;
     }
     while start <= end {
-        let tz = if start == 0 { 32 } else { start.trailing_zeros() };
+        let tz = if start == 0 {
+            32
+        } else {
+            start.trailing_zeros()
+        };
         let mut max_size = 1_u64 << tz;
         let rem = u64::from(end) - u64::from(start) + 1;
         while max_size > rem {
@@ -239,7 +242,11 @@ fn push_v6_range_as_cidrs(out: &mut Vec<IpNet>, mut start: u128, end: u128) {
         return;
     }
     loop {
-        let tz = if start == 0 { 128 } else { start.trailing_zeros() };
+        let tz = if start == 0 {
+            128
+        } else {
+            start.trailing_zeros()
+        };
         let rem_minus_one = end - start;
         let max_pow = if rem_minus_one == u128::MAX {
             128
@@ -266,9 +273,7 @@ fn push_v6_range_as_cidrs(out: &mut Vec<IpNet>, mut start: u128, end: u128) {
 fn bitvec_get(words: &[u64], bit_idx: usize) -> bool {
     let word = bit_idx / 64;
     let offset = bit_idx % 64;
-    words
-        .get(word)
-        .is_some_and(|w| ((w >> offset) & 1) != 0)
+    words.get(word).is_some_and(|w| ((w >> offset) & 1) != 0)
 }
 
 fn read_u64_le_vec(cur: &mut Cursor<'_>, count: usize) -> Result<Vec<u64>> {
@@ -357,7 +362,8 @@ fn read_domain_item(cur: &mut Cursor<'_>, rule: &mut SrsRuleData) -> Result<()> 
                     if let Ok(decoded) = std::str::from_utf8(&rev) {
                         if let Some(sfx) = decoded.strip_prefix('\x01') {
                             if !sfx.is_empty() {
-                                rule.suffix_domains.push(sfx.trim_start_matches('.').to_owned());
+                                rule.suffix_domains
+                                    .push(sfx.trim_start_matches('.').to_owned());
                             }
                         } else if let Some(sfx) = decoded.strip_prefix('.') {
                             if !sfx.is_empty() {
@@ -413,8 +419,9 @@ fn read_rule_entry(cur: &mut Cursor<'_>, depth: usize) -> Result<SrsRuleEntry> {
                         }
                     }
                     ITEM_SOURCE_PORT => {
-                        let count = usize::try_from(cur.read_uvarint()?)
-                            .map_err(|_| ZurvanError::Protocol("SRS source port overflow".into()))?;
+                        let count = usize::try_from(cur.read_uvarint()?).map_err(|_| {
+                            ZurvanError::Protocol("SRS source port overflow".into())
+                        })?;
                         for _ in 0..count {
                             rule.source_ports.push(cur.read_u16_be()?);
                         }
@@ -494,11 +501,7 @@ fn read_rule_entry(cur: &mut Cursor<'_>, depth: usize) -> Result<SrsRuleEntry> {
     }
 }
 
-fn apply_rule_entry(
-    entry: SrsRuleEntry,
-    compiler: &mut RuleSetCompiler,
-    decoded: &mut SrsDecoded,
-) {
+fn apply_rule_entry(entry: SrsRuleEntry, compiler: &mut RuleSetCompiler, decoded: &mut SrsDecoded) {
     match entry {
         SrsRuleEntry::Default(rule) => {
             let rule = *rule;
@@ -542,7 +545,9 @@ fn apply_rule_entry(
         }
         SrsRuleEntry::Logical(logical) => {
             if logical.invert || logical.mode_and {
-                tracing::warn!("preserving logical AND/inverted SRS rule separately instead of flattening");
+                tracing::warn!(
+                    "preserving logical AND/inverted SRS rule separately instead of flattening"
+                );
                 decoded.logical_rules.push(logical);
             } else {
                 for sub in logical.rules {

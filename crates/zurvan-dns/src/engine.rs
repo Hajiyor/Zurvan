@@ -250,12 +250,7 @@ impl DnsEngine {
                                 key: bg_key.clone(),
                             };
                             let _ = bg_self
-                                .query_and_store(
-                                    &bg_domain,
-                                    &bg_upstream,
-                                    bg_key,
-                                    bg_disable_cache,
-                                )
+                                .query_and_store(&bg_domain, &bg_upstream, bg_key, bg_disable_cache)
                                 .await;
                         });
                     }
@@ -343,9 +338,7 @@ impl DnsEngine {
                 }
             }
         }
-        if !any_ok
-            && let Some(err) = last_err
-        {
+        if !any_ok && let Some(err) = last_err {
             return Err(err);
         }
 

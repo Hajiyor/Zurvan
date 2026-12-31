@@ -74,7 +74,13 @@ impl TailscaleNodeState {
         let host_slug: String = parse_control_url(control_url)
             .map_or_else(|_| "default".to_owned(), |(_, h, p)| format!("{h}_{p}"))
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         Some(base.join("zurvan").join("tailscale").join(host_slug))
     }
@@ -103,10 +109,7 @@ pub fn format_ts_key(prefix: &str, key: &[u8; 32]) -> String {
 }
 
 pub fn parse_ts_key(raw: &str) -> Result<[u8; 32]> {
-    let hex_part = raw
-        .split_once(':')
-        .map_or(raw, |(_, rest)| rest)
-        .trim();
+    let hex_part = raw.split_once(':').map_or(raw, |(_, rest)| rest).trim();
     if hex_part.len() != 64 {
         return Err(ZurvanError::Protocol(format!(
             "invalid tailscale key length: {}",
@@ -196,10 +199,7 @@ pub struct NetMap {
 
 impl NetMap {
     pub fn resolve_magic_dns(&self, hostname: &str) -> Vec<IpAddr> {
-        let needle = hostname
-            .trim()
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
+        let needle = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
         let suffix = self.dns.suffix.trim_matches('.').to_ascii_lowercase();
         let short = if suffix.is_empty() {
             &needle
@@ -218,14 +218,22 @@ impl NetMap {
         Vec::new()
     }
 
-    pub fn select_peer_for_ip(&self, dst: IpAddr, exit_node: Option<&str>) -> Option<&TailscalePeer> {
+    pub fn select_peer_for_ip(
+        &self,
+        dst: IpAddr,
+        exit_node: Option<&str>,
+    ) -> Option<&TailscalePeer> {
         for peer in &self.peers {
             if peer.addresses.contains(&dst) {
                 return Some(peer);
             }
         }
         for peer in &self.peers {
-            if peer.allowed_ips.iter().any(|net| net.prefix_len() > 0 && net.contains(&dst)) {
+            if peer
+                .allowed_ips
+                .iter()
+                .any(|net| net.prefix_len() > 0 && net.contains(&dst))
+            {
                 return Some(peer);
             }
         }
@@ -377,7 +385,11 @@ pub fn parse_control_url(url: &str) -> Result<(bool, String, u16)> {
             .map_err(|_| ZurvanError::Protocol(format!("invalid control port: {p}")))?;
         return Ok((is_https, h.to_owned(), port));
     }
-    Ok((is_https, authority.to_owned(), if is_https { 443 } else { 80 }))
+    Ok((
+        is_https,
+        authority.to_owned(),
+        if is_https { 443 } else { 80 },
+    ))
 }
 
 async fn dial_control_stream(
@@ -510,7 +522,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ts2021NoiseStream<S> {
                 break pos + 4;
             }
             if head_buf.len() > 16 * 1024 {
-                return Err(ZurvanError::Protocol("ts2021 HTTP headers too large".into()));
+                return Err(ZurvanError::Protocol(
+                    "ts2021 HTTP headers too large".into(),
+                ));
             }
         };
         let status_line = String::from_utf8_lossy(&head_buf[..header_end])
@@ -604,7 +618,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for Ts2021NoiseStream<S> {
             }
             if self.read_raw.len() >= 3 {
                 let msg_type = self.read_raw[0];
-                let frame_len = usize::from(u16::from_be_bytes([self.read_raw[1], self.read_raw[2]]));
+                let frame_len =
+                    usize::from(u16::from_be_bytes([self.read_raw[1], self.read_raw[2]]));
                 if self.read_raw.len() >= 3 + frame_len {
                     let frame = self.read_raw.split_to(3 + frame_len);
                     if msg_type != TS2021_MSG_TRANSPORT {
@@ -742,8 +757,8 @@ async fn h2_json_post(
     let mut body = resp.into_body();
     let mut out = Vec::new();
     while let Some(chunk_res) = body.data().await {
-        let chunk = chunk_res
-            .map_err(|e| ZurvanError::Protocol(format!("ts2021 h2 read body: {e}")))?;
+        let chunk =
+            chunk_res.map_err(|e| ZurvanError::Protocol(format!("ts2021 h2 read body: {e}")))?;
         let _ = body.flow_control().release_capacity(chunk.len());
         out.extend_from_slice(&chunk);
         if read_single_len_prefixed && out.len() >= 4 {
@@ -767,7 +782,10 @@ pub fn parse_map_response_json(raw: &[u8], self_node_key: [u8; 32]) -> Result<Ne
     let v: serde_json::Value = serde_json::from_slice(raw)
         .map_err(|e| ZurvanError::Protocol(format!("ts2021 map response JSON: {e}")))?;
     let mut self_addresses = Vec::new();
-    if let Some(arr) = v.pointer("/Node/Addresses").and_then(serde_json::Value::as_array) {
+    if let Some(arr) = v
+        .pointer("/Node/Addresses")
+        .and_then(serde_json::Value::as_array)
+    {
         for item in arr {
             if let Some(s) = item.as_str() {
                 if let Ok(net) = s.parse::<ipnet::IpNet>() {
@@ -1027,7 +1045,8 @@ pub async fn sync_control_plane_once_with_dialer(
     timeout: Duration,
     dialer: Option<&dyn Dialer>,
 ) -> Result<NetMap> {
-    let server_pub = fetch_control_public_key_with_dialer(&cfg.control_url, timeout, dialer).await?;
+    let server_pub =
+        fetch_control_public_key_with_dialer(&cfg.control_url, timeout, dialer).await?;
     let (io, host_header) = dial_control_stream(&cfg.control_url, timeout, dialer).await?;
     let noise_stream = Ts2021NoiseStream::connect(io, &host_header, state, server_pub).await?;
     let (mut h2_client, h2_conn) = h2::client::handshake(noise_stream)
@@ -1059,8 +1078,7 @@ pub async fn sync_control_plane_once_with_dialer(
     });
     let reg_bytes = serde_json::to_vec(&reg_body)
         .map_err(|e| ZurvanError::Protocol(format!("ts2021 register encode: {e}")))?;
-    let reg_resp_raw =
-        h2_json_post(&mut h2_client, "/machine/register", reg_bytes, false).await?;
+    let reg_resp_raw = h2_json_post(&mut h2_client, "/machine/register", reg_bytes, false).await?;
     let mut reg_outcome = parse_register_response_json(&reg_resp_raw)?;
     if let Some(err_msg) = reg_outcome.error {
         return Err(ZurvanError::Protocol(format!(

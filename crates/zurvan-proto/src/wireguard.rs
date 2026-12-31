@@ -401,7 +401,9 @@ impl WgTransportSession {
             copy
         };
         if standard.len() < 32 {
-            return Err(ZurvanError::Protocol("truncated WireGuard data packet".into()));
+            return Err(ZurvanError::Protocol(
+                "truncated WireGuard data packet".into(),
+            ));
         }
         let pkt_type = u32::from_le_bytes([standard[0], standard[1], standard[2], standard[3]]);
         if pkt_type != WG_TYPE_TRANSPORT_DATA {
@@ -411,7 +413,9 @@ impl WgTransportSession {
         }
         let recv_idx = u32::from_le_bytes([standard[4], standard[5], standard[6], standard[7]]);
         if recv_idx != self.sender_index {
-            return Err(ZurvanError::Protocol("WireGuard receiver index mismatch".into()));
+            return Err(ZurvanError::Protocol(
+                "WireGuard receiver index mismatch".into(),
+            ));
         }
         let counter = u64::from_le_bytes([
             standard[8],
@@ -426,7 +430,9 @@ impl WgTransportSession {
         if let Ok(guard) = self.replay_window.lock()
             && !guard.is_acceptable(counter)
         {
-            return Err(ZurvanError::Protocol("WireGuard replay window exceeded".into()));
+            return Err(ZurvanError::Protocol(
+                "WireGuard replay window exceeded".into(),
+            ));
         }
         let plain = wg_aead_decrypt(self.recv_key.as_bytes(), counter, &standard[16..], &[])?;
         if let Ok(mut guard) = self.replay_window.lock() {
@@ -590,7 +596,8 @@ pub struct WgHandshakeResponder {
 
 impl std::fmt::Debug for WgHandshakeResponder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WgHandshakeResponder").finish_non_exhaustive()
+        f.debug_struct("WgHandshakeResponder")
+            .finish_non_exhaustive()
     }
 }
 
@@ -619,7 +626,8 @@ impl WgHandshakeResponder {
         init: &[u8],
         responder_index: u32,
     ) -> Result<([u8; 92], WgTransportSession)> {
-        let (resp, sess, _peer_pub) = self.handle_initiation_with_peer(init, responder_index, None)?;
+        let (resp, sess, _peer_pub) =
+            self.handle_initiation_with_peer(init, responder_index, None)?;
         Ok((resp, sess))
     }
 
@@ -794,7 +802,13 @@ fn parse_ipv4_udp_packet(pkt: &[u8]) -> Option<(Ipv4Addr, u16, Ipv4Addr, u16, &[
     if udp_len < 8 || ihl + udp_len > pkt.len() {
         return None;
     }
-    Some((src_ip, src_port, dst_ip, dst_port, &pkt[ihl + 8..ihl + udp_len]))
+    Some((
+        src_ip,
+        src_port,
+        dst_ip,
+        dst_port,
+        &pkt[ihl + 8..ihl + udp_len],
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1357,13 +1371,12 @@ impl WireGuardOutbound {
         };
         let initiator = self.send_handshake_init_on(transport.as_ref()).await?;
 
-        let resp_raw =
-            tokio::time::timeout(self.config.connect_timeout, transport.recv_packet())
-                .await
-                .map_err(|_| ZurvanError::Timeout {
-                    operation: "wireguard_handshake",
-                    duration: self.config.connect_timeout,
-                })??;
+        let resp_raw = tokio::time::timeout(self.config.connect_timeout, transport.recv_packet())
+            .await
+            .map_err(|_| ZurvanError::Timeout {
+                operation: "wireguard_handshake",
+                duration: self.config.connect_timeout,
+            })??;
         let resp_standard = if let Some(obfs) = &self.obfs {
             obfs.deobfuscate_inbound(&resp_raw).ok_or_else(|| {
                 ZurvanError::Protocol("AmneziaWG handshake response deobfuscation failed".into())
@@ -1387,7 +1400,9 @@ impl WireGuardOutbound {
                 let Ok(plain) = rx_sess.decrypt_transport_packet(&raw) else {
                     continue;
                 };
-                if let Some(seg) = parse_ipv4_tcp_packet(&plain).or_else(|| parse_ipv6_tcp_packet(&plain)) {
+                if let Some(seg) =
+                    parse_ipv4_tcp_packet(&plain).or_else(|| parse_ipv6_tcp_packet(&plain))
+                {
                     if let Some(tx) = rx_tcp.get(&seg.dst_port) {
                         let _ = tx.try_send(plain);
                     }
@@ -1528,7 +1543,8 @@ impl Outbound for WireGuardOutbound {
                         });
                     }
                 };
-                let parsed = parse_ipv4_tcp_packet(&plain).or_else(|| parse_ipv6_tcp_packet(&plain));
+                let parsed =
+                    parse_ipv4_tcp_packet(&plain).or_else(|| parse_ipv6_tcp_packet(&plain));
                 if let Some(seg) = parsed
                     && seg.src_port == dst_port
                     && seg.dst_port == src_port

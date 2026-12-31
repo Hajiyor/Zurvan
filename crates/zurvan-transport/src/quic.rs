@@ -79,11 +79,16 @@ pub fn parse_port_hopping_spec(spec: &str) -> Vec<u16> {
             continue;
         }
         if let Some((start_s, end_s)) = trimmed.split_once('-') {
-            if let (Ok(start), Ok(end)) = (start_s.trim().parse::<u16>(), end_s.trim().parse::<u16>())
+            if let (Ok(start), Ok(end)) =
+                (start_s.trim().parse::<u16>(), end_s.trim().parse::<u16>())
                 && start > 0
                 && end > 0
             {
-                let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+                let (lo, hi) = if start <= end {
+                    (start, end)
+                } else {
+                    (end, start)
+                };
                 for p in lo..=hi {
                     ports.push(p);
                 }
@@ -345,7 +350,10 @@ impl BrutalController {
         let rtt_secs = self.rtt.as_secs_f64().clamp(0.005, 1.0);
 
         let computed = (effective_bps * rtt_secs * 1.5) as u64;
-        self.window = computed.clamp(self.mtu * 10, (self.target_bps.saturating_mul(2)).max(self.mtu * 32));
+        self.window = computed.clamp(
+            self.mtu * 10,
+            (self.target_bps.saturating_mul(2)).max(self.mtu * 32),
+        );
 
         if total > 2 * 1024 * 1024 {
             self.acked_bytes /= 2;
@@ -569,8 +577,9 @@ pub fn bind_quic_client(
             options.hop_interval,
             options.logical_server_port,
         ));
-        let ep = Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, wrapped, runtime)
-            .map_err(ZurvanError::Io)?;
+        let ep =
+            Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, wrapped, runtime)
+                .map_err(ZurvanError::Io)?;
         if let Ok(addr) = ep.local_addr() {
             transform_registry().insert(
                 addr,
@@ -586,8 +595,7 @@ pub fn bind_quic_client(
         }
         ep
     } else {
-        Endpoint::new(EndpointConfig::default(), None, std_udp, runtime)
-            .map_err(ZurvanError::Io)?
+        Endpoint::new(EndpointConfig::default(), None, std_udp, runtime).map_err(ZurvanError::Io)?
     };
     endpoint.set_default_client_config(client_cfg);
     Ok(endpoint)
@@ -596,11 +604,13 @@ pub fn bind_quic_client(
 pub fn migrate_quic_endpoint(endpoint: &Endpoint, new_bind: SocketAddr) -> Result<()> {
     let old_addr = endpoint.local_addr().ok();
     let spec = old_addr.and_then(|addr| transform_registry().remove(&addr).map(|(_, v)| v));
-    let sock_opts = spec.as_ref().map_or_else(UdpSocketOptions::default, |s| UdpSocketOptions {
-        recv_buffer_size: Some(s.udp_recv_buffer),
-        send_buffer_size: Some(s.udp_send_buffer),
-        ..UdpSocketOptions::default()
-    });
+    let sock_opts = spec
+        .as_ref()
+        .map_or_else(UdpSocketOptions::default, |s| UdpSocketOptions {
+            recv_buffer_size: Some(s.udp_recv_buffer),
+            send_buffer_size: Some(s.udp_send_buffer),
+            ..UdpSocketOptions::default()
+        });
     let std_udp = UdpSocketFactory::new(sock_opts).bind_std(new_bind)?;
     if let Some(spec) = spec {
         let runtime = quinn::default_runtime()

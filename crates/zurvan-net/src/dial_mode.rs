@@ -282,17 +282,15 @@ impl AsyncWrite for DialModeStream {
         let this = &mut *self;
         loop {
             match &mut this.phase {
-                WritePhase::RestoringTtl { sleep, reported } => {
-                    match sleep.as_mut().poll(cx) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(()) => {
-                            let rep = *reported;
-                            this.phase = WritePhase::Idle;
-                            this.restore_default_ttl()?;
-                            return Poll::Ready(Ok(rep));
-                        }
+                WritePhase::RestoringTtl { sleep, reported } => match sleep.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(()) => {
+                        let rep = *reported;
+                        this.phase = WritePhase::Idle;
+                        this.restore_default_ttl()?;
+                        return Poll::Ready(Ok(rep));
                     }
-                }
+                },
                 WritePhase::DrainingRemainder {
                     buf: rem,
                     pos,
@@ -540,15 +538,8 @@ fn set_socket_ttl(stream: &TcpStream, is_ipv6: bool, ttl: i32) -> io::Result<()>
     let val: libc::c_int = ttl;
     let len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).unwrap_or(4);
     #[allow(unsafe_code)]
-    let rc = unsafe {
-        libc::setsockopt(
-            fd,
-            level,
-            opt,
-            (&raw const val).cast::<libc::c_void>(),
-            len,
-        )
-    };
+    let rc =
+        unsafe { libc::setsockopt(fd, level, opt, (&raw const val).cast::<libc::c_void>(), len) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -564,7 +555,14 @@ fn send_oob_raw(stream: &TcpStream, data: &[u8]) -> io::Result<usize> {
     }
     let fd = stream.as_raw_fd();
     #[allow(unsafe_code)]
-    let rc = unsafe { libc::send(fd, data.as_ptr().cast::<libc::c_void>(), data.len(), libc::MSG_OOB) };
+    let rc = unsafe {
+        libc::send(
+            fd,
+            data.as_ptr().cast::<libc::c_void>(),
+            data.len(),
+            libc::MSG_OOB,
+        )
+    };
     if rc < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -641,7 +639,7 @@ fn set_socket_ttl(stream: &TcpStream, is_ipv6: bool, ttl: i32) -> io::Result<()>
 fn send_oob_raw(stream: &TcpStream, data: &[u8]) -> io::Result<usize> {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{
-        MSG_OOB, SOCKET, SOCKET_ERROR, WSABUF, WSAGetLastError, WSASend, WSAEWOULDBLOCK,
+        MSG_OOB, SOCKET, SOCKET_ERROR, WSABUF, WSAEWOULDBLOCK, WSAGetLastError, WSASend,
     };
 
     if data.is_empty() {

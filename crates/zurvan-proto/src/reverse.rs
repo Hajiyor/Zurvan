@@ -101,7 +101,11 @@ impl ReversePortal {
             .map_err(|_| ZurvanError::Closed("reverse bridge channel closed"))
     }
 
-    pub async fn dispatch_to_bridge_by_id(&self, bridge_id: &str, stream: BoxedStream) -> Result<()> {
+    pub async fn dispatch_to_bridge_by_id(
+        &self,
+        bridge_id: &str,
+        stream: BoxedStream,
+    ) -> Result<()> {
         let sender = self
             .bridges
             .get(bridge_id)
@@ -123,8 +127,9 @@ pub async fn write_reverse_handshake<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     domain: &str,
 ) -> Result<()> {
-    let dom_len = u16::try_from(domain.len())
-        .map_err(|_| ZurvanError::Protocol("reverse handshake domain exceeds 65535 bytes".into()))?;
+    let dom_len = u16::try_from(domain.len()).map_err(|_| {
+        ZurvanError::Protocol("reverse handshake domain exceeds 65535 bytes".into())
+    })?;
     let mut hdr = Vec::with_capacity(6 + domain.len());
     hdr.extend_from_slice(&REVERSE_MAGIC);
     hdr.extend_from_slice(&dom_len.to_be_bytes());
@@ -140,7 +145,9 @@ pub async fn read_reverse_handshake<R: tokio::io::AsyncRead + Unpin>(
     let mut hdr = [0_u8; 6];
     reader.read_exact(&mut hdr).await?;
     if hdr[..4] != REVERSE_MAGIC {
-        return Err(ZurvanError::Protocol("invalid reverse proxy handshake magic".into()));
+        return Err(ZurvanError::Protocol(
+            "invalid reverse proxy handshake magic".into(),
+        ));
     }
     let len = usize::from(u16::from_be_bytes([hdr[4], hdr[5]]));
     let mut dom = vec![0_u8; len];

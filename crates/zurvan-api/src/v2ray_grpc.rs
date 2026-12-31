@@ -532,9 +532,10 @@ impl V2RayApiDispatcher {
         };
         if reset {
             let val = match kind {
-                "user" => self
-                    .control_plane
-                    .query_single_user_traffic(target, !is_downlink, is_downlink),
+                "user" => {
+                    self.control_plane
+                        .query_single_user_traffic(target, !is_downlink, is_downlink)
+                }
                 "inbound" => self.control_plane.query_single_inbound_traffic(
                     target,
                     !is_downlink,
@@ -553,13 +554,16 @@ impl V2RayApiDispatcher {
                 .query_inbound_stats_matching(false, |t| t == target),
             _ => return 0,
         };
-        stats.into_iter().find(|s| s.name == target).map_or(0_i64, |s| {
-            if is_downlink {
-                s.bytes_down.cast_signed()
-            } else {
-                s.bytes_up.cast_signed()
-            }
-        })
+        stats
+            .into_iter()
+            .find(|s| s.name == target)
+            .map_or(0_i64, |s| {
+                if is_downlink {
+                    s.bytes_down.cast_signed()
+                } else {
+                    s.bytes_up.cast_signed()
+                }
+            })
     }
 
     fn build_balancer_info(&self) -> serde_json::Value {
@@ -730,11 +734,7 @@ impl V2RayApiDispatcher {
                     );
                     put_pb_int64(&mut out, 4, health.uptime_secs.cast_signed());
                     put_pb_int64(&mut out, 5, rss_bytes.cast_signed());
-                    put_pb_int64(
-                        &mut out,
-                        6,
-                        i64::try_from(open_fds).unwrap_or(i64::MAX),
-                    );
+                    put_pb_int64(&mut out, 6, i64::try_from(open_fds).unwrap_or(i64::MAX));
                     put_pb_int64(&mut out, 7, tracker_snap.total_bytes_up.cast_signed());
                     put_pb_int64(&mut out, 8, tracker_snap.total_bytes_down.cast_signed());
                     Ok(out.to_vec())
@@ -746,8 +746,9 @@ impl V2RayApiDispatcher {
                     return Err(ZurvanError::Protocol("HandlerService not enabled".into()));
                 }
                 if is_json {
-                    let v: serde_json::Value = serde_json::from_slice(req_body)
-                        .map_err(|e| ZurvanError::Protocol(format!("HandlerService decode: {e}")))?;
+                    let v: serde_json::Value = serde_json::from_slice(req_body).map_err(|e| {
+                        ZurvanError::Protocol(format!("HandlerService decode: {e}"))
+                    })?;
                     let id = v
                         .get("email")
                         .or_else(|| v.get("id"))
@@ -1028,7 +1029,12 @@ impl SsmApiHandler {
         Self { control_plane }
     }
 
-    pub fn handle_request(&self, method: &str, path_and_query: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    pub fn handle_request(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: &[u8],
+    ) -> (u16, Vec<u8>) {
         self.handle_request_with_auth(method, path_and_query, body, None)
     }
 
@@ -1095,8 +1101,10 @@ impl SsmApiHandler {
                             Ok(()) => (200, b"{\"status\":\"ok\"}".to_vec()),
                             Err(err) => (
                                 400,
-                                serde_json::to_vec(&serde_json::json!({ "error": err.to_string() }))
-                                    .unwrap_or_else(|_| b"{\"error\":\"update failed\"}".to_vec()),
+                                serde_json::to_vec(
+                                    &serde_json::json!({ "error": err.to_string() }),
+                                )
+                                .unwrap_or_else(|_| b"{\"error\":\"update failed\"}".to_vec()),
                             ),
                         }
                     }

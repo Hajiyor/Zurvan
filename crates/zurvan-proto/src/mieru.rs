@@ -107,7 +107,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for MieruStream<S> {
                 return Poll::Ready(Ok(()));
             }
             if this.read_raw.len() >= 2 {
-                let frame_len = usize::from(u16::from_be_bytes([this.read_raw[0], this.read_raw[1]]));
+                let frame_len =
+                    usize::from(u16::from_be_bytes([this.read_raw[0], this.read_raw[1]]));
                 if this.read_raw.len() >= 2 + frame_len {
                     let _ = this.read_raw.split_to(2);
                     let ct = this.read_raw.split_to(frame_len);
@@ -274,7 +275,8 @@ impl Outbound for MieruOutbound {
             tcp.read_exact(&mut server_nonce).await?;
             let (tx_key, rx_key) =
                 derive_mieru_session_keys(&master_key, &client_nonce, &server_nonce)?;
-            let mut stream = MieruStream::with_directional_keys(tcp, tx_key, rx_key, self.config.mtu);
+            let mut stream =
+                MieruStream::with_directional_keys(tcp, tx_key, rx_key, self.config.mtu);
             let dest_s = meta.destination.to_string();
             let dest_len = u16::try_from(dest_s.len())
                 .map_err(|_| ZurvanError::InvalidAddress("Mieru destination too long".into()))?;

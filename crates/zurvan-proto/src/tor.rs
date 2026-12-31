@@ -69,10 +69,7 @@ impl TorOutbound {
     }
 
     pub fn build_tor_args(&self) -> Vec<String> {
-        let mut args = vec![
-            "--SocksPort".to_owned(),
-            self.config.socks_addr.to_string(),
-        ];
+        let mut args = vec!["--SocksPort".to_owned(), self.config.socks_addr.to_string()];
         if let Some(ref dir) = self.config.data_directory {
             args.push("--DataDirectory".to_owned());
             args.push(dir.display().to_string());

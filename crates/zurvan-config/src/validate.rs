@@ -267,7 +267,12 @@ fn validate_inbound_settings(
             password,
             mtu,
         } => {
-            validate_non_empty(format!("{prefix}.username"), username, "Mieru username", issues);
+            validate_non_empty(
+                format!("{prefix}.username"),
+                username,
+                "Mieru username",
+                issues,
+            );
             validate_non_empty_secret(prefix, "password", password, "Mieru password", issues);
             if *mtu < 576 {
                 issues.push(ValidationIssue::new(
@@ -963,9 +968,7 @@ fn validate_route_rule(
         if !is_valid_port_range(range) {
             issues.push(ValidationIssue::new(
                 format!("{prefix}.port_range[{p_idx}]"),
-                format!(
-                    "invalid port_range '{range}' (expected 'start:end' with start <= end)"
-                ),
+                format!("invalid port_range '{range}' (expected 'start:end' with start <= end)"),
             ));
         }
     }
@@ -1139,7 +1142,12 @@ fn validate_reverse(config: &Config, issues: &mut Vec<ValidationIssue>) {
                 format!("duplicate reverse bridge tag '{}'", b.tag),
             ));
         }
-        validate_non_empty(format!("{prefix}.domain"), &b.domain, "reverse bridge domain", issues);
+        validate_non_empty(
+            format!("{prefix}.domain"),
+            &b.domain,
+            "reverse bridge domain",
+            issues,
+        );
     }
     let mut portal_tags = HashSet::new();
     for (idx, p) in reverse.portals.iter().enumerate() {
@@ -1155,7 +1163,12 @@ fn validate_reverse(config: &Config, issues: &mut Vec<ValidationIssue>) {
                 format!("duplicate reverse portal tag '{}'", p.tag),
             ));
         }
-        validate_non_empty(format!("{prefix}.domain"), &p.domain, "reverse portal domain", issues);
+        validate_non_empty(
+            format!("{prefix}.domain"),
+            &p.domain,
+            "reverse portal domain",
+            issues,
+        );
     }
 }
 

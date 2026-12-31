@@ -38,7 +38,9 @@ impl Nat64Translator {
         if octets[..12] != self.prefix96 {
             return None;
         }
-        Some(Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]))
+        Some(Ipv4Addr::new(
+            octets[12], octets[13], octets[14], octets[15],
+        ))
     }
 
     pub fn try_translate_v4_to_v6_header(

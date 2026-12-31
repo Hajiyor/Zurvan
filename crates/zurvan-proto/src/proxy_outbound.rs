@@ -48,10 +48,7 @@ impl Socks5Outbound {
     }
 
     #[must_use]
-    pub fn with_dialer(
-        mut self,
-        dialer: std::sync::Arc<dyn zurvan_common::Dialer>,
-    ) -> Self {
+    pub fn with_dialer(mut self, dialer: std::sync::Arc<dyn zurvan_common::Dialer>) -> Self {
         self.dialer = Some(dialer);
         self
     }
@@ -305,16 +302,10 @@ impl Socks5Outbound {
                 let mut d = vec![0_u8; usize::from(len[0]) + 2];
                 tcp.read_exact(&mut d).await.map_err(ZurvanError::Io)?;
                 let domain = String::from_utf8_lossy(&d[..usize::from(len[0])]);
-                let port = u16::from_be_bytes([
-                    d[usize::from(len[0])],
-                    d[usize::from(len[0]) + 1],
-                ]);
-                let addrs = zurvan_net::resolve_host_cached(
-                    &domain,
-                    port,
-                    self.config.connect_timeout,
-                )
-                .await?;
+                let port = u16::from_be_bytes([d[usize::from(len[0])], d[usize::from(len[0]) + 1]]);
+                let addrs =
+                    zurvan_net::resolve_host_cached(&domain, port, self.config.connect_timeout)
+                        .await?;
                 addrs[0]
             }
             atyp => {
@@ -358,7 +349,11 @@ impl zurvan_common::PacketConn for Socks5UdpPacketConn {
     fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<(usize, Address)>> {
         Box::pin(async move {
             let mut raw = vec![0_u8; 65_535];
-            let (n, _) = self.udp.recv_from(&mut raw).await.map_err(ZurvanError::Io)?;
+            let (n, _) = self
+                .udp
+                .recv_from(&mut raw)
+                .await
+                .map_err(ZurvanError::Io)?;
             let (addr, payload) = crate::inbound::socks5::decode_socks5_udp_packet(&raw[..n])?;
             let take = payload.len().min(buf.len());
             buf[..take].copy_from_slice(&payload[..take]);
@@ -438,10 +433,7 @@ impl HttpOutbound {
     }
 
     #[must_use]
-    pub fn with_dialer(
-        mut self,
-        dialer: std::sync::Arc<dyn zurvan_common::Dialer>,
-    ) -> Self {
+    pub fn with_dialer(mut self, dialer: std::sync::Arc<dyn zurvan_common::Dialer>) -> Self {
         self.dialer = Some(dialer);
         self
     }

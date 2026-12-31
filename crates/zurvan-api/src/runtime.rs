@@ -50,12 +50,7 @@ impl RuntimeServices {
             .api
             .as_ref()
             .and_then(|a| a.secret.as_ref().map(|s| s.expose().to_owned()));
-        let control_plane = ControlPlane::new(
-            tracker,
-            metrics,
-            Some(Arc::clone(&engine)),
-            secret,
-        );
+        let control_plane = ControlPlane::new(tracker, metrics, Some(Arc::clone(&engine)), secret);
         control_plane.sync_selectors_from_list(engine.selectors());
 
         let mut cache_file = None;

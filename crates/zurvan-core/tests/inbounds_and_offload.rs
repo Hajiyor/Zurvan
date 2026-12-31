@@ -14,14 +14,14 @@ use zurvan_common::{
     SessionMeta,
 };
 use zurvan_crypto::{SecretKey, X25519Keypair};
+use zurvan_proto::wireguard::{
+    build_ipv6_tcp_packet, build_ipv6_udp_packet, parse_ipv6_udp_packet,
+};
 use zurvan_proto::{
     AnyTlsCommand, AnyTlsFrame, AnyTlsInbound, AnyTlsPaddingScheme, AnyTlsStream, AuthStore,
     SessionHandler, Socks5Inbound, Socks5Outbound, Socks5OutboundConfig, WireGuardInbound,
     WireGuardOutbound, WireGuardOutboundConfig, WireGuardPeerConfig, anytls_client_auth,
     write_anytls_frame,
-};
-use zurvan_proto::wireguard::{
-    build_ipv6_tcp_packet, build_ipv6_udp_packet, parse_ipv6_udp_packet,
 };
 use zurvan_transport::{decode_grpc_gun_frame, encode_grpc_gun_frame_gzip};
 
@@ -292,6 +292,7 @@ async fn iodine_dns_tunnel_inbound_and_outbound_live_e2e() {
             cert_pem: None,
             key_pem: None,
             alpn: None,
+            target_addr: None,
             users: Vec::new(),
         },
         handler,

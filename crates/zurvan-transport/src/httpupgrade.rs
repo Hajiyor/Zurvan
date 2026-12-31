@@ -187,7 +187,8 @@ pub async fn httpupgrade_accept<S: ProxyStream>(
         )));
     }
 
-    let resp = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+    let resp =
+        b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
     stream.write_all(resp).await?;
     stream.flush().await?;
 

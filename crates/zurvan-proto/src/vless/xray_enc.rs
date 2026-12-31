@@ -513,10 +513,7 @@ impl<S: ProxyStream> XrayVlessEncStream<S> {
         let enc_srv_pad_body = write_aead.seal(&srv_pad_plain, &[])?;
 
         let mut resp_wire = Vec::with_capacity(
-            enc_pfs_resp.len()
-                + enc_ticket.len()
-                + enc_srv_pad_len.len()
-                + enc_srv_pad_body.len(),
+            enc_pfs_resp.len() + enc_ticket.len() + enc_srv_pad_len.len() + enc_srv_pad_body.len(),
         );
         resp_wire.extend_from_slice(&enc_pfs_resp);
         resp_wire.extend_from_slice(&enc_ticket);

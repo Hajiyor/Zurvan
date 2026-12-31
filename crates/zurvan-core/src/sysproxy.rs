@@ -833,7 +833,9 @@ impl NativeWindowsProxyStore {
         }
 
         let wide: Vec<u16> = buf[..byte_len as usize]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_ne_bytes([c[0], c[1]]))
             .collect();
         let trimmed_len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
@@ -849,28 +851,24 @@ impl NativeWindowsProxyStore {
         use windows_sys::Win32::System::Registry::{REG_DWORD, RegDeleteValueW, RegSetValueExW};
 
         let name_w = Self::to_wide_nul(name);
-        match value {
-            Some(v) => {
-                let bytes = v.to_ne_bytes();
+        if let Some(v) = value {
+            let bytes = v.to_ne_bytes();
 
-                #[allow(unsafe_code)]
-                let rc = unsafe {
-                    RegSetValueExW(hkey, name_w.as_ptr(), 0, REG_DWORD, bytes.as_ptr(), 4)
-                };
-                if rc != ERROR_SUCCESS {
-                    return Err(ZurvanError::Other(format!(
-                        "RegSetValueExW('{name}') failed with Win32 error {rc}"
-                    )));
-                }
+            #[allow(unsafe_code)]
+            let rc =
+                unsafe { RegSetValueExW(hkey, name_w.as_ptr(), 0, REG_DWORD, bytes.as_ptr(), 4) };
+            if rc != ERROR_SUCCESS {
+                return Err(ZurvanError::Other(format!(
+                    "RegSetValueExW('{name}') failed with Win32 error {rc}"
+                )));
             }
-            None => {
-                #[allow(unsafe_code)]
-                let rc = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
-                if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
-                    return Err(ZurvanError::Other(format!(
-                        "RegDeleteValueW('{name}') failed with Win32 error {rc}"
-                    )));
-                }
+        } else {
+            #[allow(unsafe_code)]
+            let rc = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
+            if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
+                return Err(ZurvanError::Other(format!(
+                    "RegDeleteValueW('{name}') failed with Win32 error {rc}"
+                )));
             }
         }
         Ok(())
@@ -885,38 +883,35 @@ impl NativeWindowsProxyStore {
         use windows_sys::Win32::System::Registry::{REG_SZ, RegDeleteValueW, RegSetValueExW};
 
         let name_w = Self::to_wide_nul(name);
-        match value {
-            Some(s) => {
-                let wide = Self::to_wide_nul(s);
-                let byte_len = u32::try_from(wide.len() * 2).map_err(|_| {
-                    ZurvanError::Other(format!("registry value '{name}' exceeds u32 length"))
-                })?;
+        if let Some(s) = value {
+            let wide = Self::to_wide_nul(s);
+            let byte_len = u32::try_from(wide.len() * 2).map_err(|_| {
+                ZurvanError::Other(format!("registry value '{name}' exceeds u32 length"))
+            })?;
 
-                #[allow(unsafe_code)]
-                let rc = unsafe {
-                    RegSetValueExW(
-                        hkey,
-                        name_w.as_ptr(),
-                        0,
-                        REG_SZ,
-                        wide.as_ptr().cast::<u8>(),
-                        byte_len,
-                    )
-                };
-                if rc != ERROR_SUCCESS {
-                    return Err(ZurvanError::Other(format!(
-                        "RegSetValueExW('{name}') failed with Win32 error {rc}"
-                    )));
-                }
+            #[allow(unsafe_code)]
+            let rc = unsafe {
+                RegSetValueExW(
+                    hkey,
+                    name_w.as_ptr(),
+                    0,
+                    REG_SZ,
+                    wide.as_ptr().cast::<u8>(),
+                    byte_len,
+                )
+            };
+            if rc != ERROR_SUCCESS {
+                return Err(ZurvanError::Other(format!(
+                    "RegSetValueExW('{name}') failed with Win32 error {rc}"
+                )));
             }
-            None => {
-                #[allow(unsafe_code)]
-                let rc = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
-                if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
-                    return Err(ZurvanError::Other(format!(
-                        "RegDeleteValueW('{name}') failed with Win32 error {rc}"
-                    )));
-                }
+        } else {
+            #[allow(unsafe_code)]
+            let rc = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
+            if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
+                return Err(ZurvanError::Other(format!(
+                    "RegDeleteValueW('{name}') failed with Win32 error {rc}"
+                )));
             }
         }
         Ok(())

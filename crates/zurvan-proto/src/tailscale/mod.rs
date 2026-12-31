@@ -34,10 +34,10 @@ pub use control::{
     sync_control_plane_once, sync_control_plane_once_with_dialer,
 };
 pub use derp::{
-    DERP_FRAME_CLIENT_INFO, DERP_FRAME_KEEP_ALIVE, DERP_FRAME_NOTE_PREFERRED,
-    DERP_FRAME_PEER_GONE, DERP_FRAME_PEER_PRESENT, DERP_FRAME_PING, DERP_FRAME_PONG,
-    DERP_FRAME_RECV_PACKET, DERP_FRAME_SEND_PACKET, DERP_FRAME_SERVER_INFO, DERP_FRAME_SERVER_KEY,
-    DERP_MAGIC, DerpClient, DerpFrame, DerpServer, DerpServerConfig, build_derp_upgrade_request,
+    DERP_FRAME_CLIENT_INFO, DERP_FRAME_KEEP_ALIVE, DERP_FRAME_NOTE_PREFERRED, DERP_FRAME_PEER_GONE,
+    DERP_FRAME_PEER_PRESENT, DERP_FRAME_PING, DERP_FRAME_PONG, DERP_FRAME_RECV_PACKET,
+    DERP_FRAME_SEND_PACKET, DERP_FRAME_SERVER_INFO, DERP_FRAME_SERVER_KEY, DERP_MAGIC, DerpClient,
+    DerpFrame, DerpServer, DerpServerConfig, build_derp_upgrade_request,
     build_stun_binding_response, decode_derp_frame, encode_derp_frame, nacl_box_open,
     nacl_box_seal, read_derp_frame, write_derp_frame,
 };
@@ -155,7 +155,11 @@ impl TailscaleInbound {
     pub fn update_netmap(&self, netmap: NetMap) {
         if let Ok(mut d) = self.disco.write() {
             for peer in &netmap.peers {
-                d.upsert_peer(peer.node_key, peer.home_derp, peer.endpoints.first().copied());
+                d.upsert_peer(
+                    peer.node_key,
+                    peer.home_derp,
+                    peer.endpoints.first().copied(),
+                );
             }
         }
         if let Ok(mut guard) = self.netmap.write() {
@@ -180,7 +184,9 @@ fn extract_ip_dst(pkt: &[u8]) -> Option<IpAddr> {
         return None;
     }
     match pkt[0] >> 4 {
-        4 if pkt.len() >= 20 => Some(IpAddr::V4(Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]))),
+        4 if pkt.len() >= 20 => Some(IpAddr::V4(Ipv4Addr::new(
+            pkt[16], pkt[17], pkt[18], pkt[19],
+        ))),
         6 if pkt.len() >= 40 => {
             let mut oct = [0_u8; 16];
             oct.copy_from_slice(&pkt[24..40]);
@@ -195,7 +201,9 @@ fn extract_ip_src(pkt: &[u8]) -> Option<IpAddr> {
         return None;
     }
     match pkt[0] >> 4 {
-        4 if pkt.len() >= 20 => Some(IpAddr::V4(Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]))),
+        4 if pkt.len() >= 20 => Some(IpAddr::V4(Ipv4Addr::new(
+            pkt[12], pkt[13], pkt[14], pkt[15],
+        ))),
         6 if pkt.len() >= 40 => {
             let mut oct = [0_u8; 16];
             oct.copy_from_slice(&pkt[8..24]);
@@ -647,7 +655,11 @@ impl TailscaleOutbound {
     pub fn update_netmap(&self, netmap: NetMap) {
         if let Ok(mut d) = self.disco.write() {
             for peer in &netmap.peers {
-                d.upsert_peer(peer.node_key, peer.home_derp, peer.endpoints.first().copied());
+                d.upsert_peer(
+                    peer.node_key,
+                    peer.home_derp,
+                    peer.endpoints.first().copied(),
+                );
             }
         }
         if let Ok(mut guard) = self.netmap.write() {
@@ -665,10 +677,7 @@ impl TailscaleOutbound {
             .unwrap_or_default()
     }
 
-    async fn get_or_connect_derp(
-        &self,
-        derp_node: Option<&DerpNode>,
-    ) -> Result<Arc<DerpClient>> {
+    async fn get_or_connect_derp(&self, derp_node: Option<&DerpNode>) -> Result<Arc<DerpClient>> {
         if let Some(ref url) = self.config.derp_url {
             if let Some(existing) = self.derp_clients.get(url) {
                 return Ok(Arc::clone(existing.value()));
@@ -688,7 +697,10 @@ impl TailscaleOutbound {
         let node = derp_node.ok_or_else(|| {
             ZurvanError::Protocol("no DERP relay node available in Tailscale NetMap".into())
         })?;
-        let key = format!("region:{}:{}:{}", node.region_id, node.host_name, node.derp_port);
+        let key = format!(
+            "region:{}:{}:{}",
+            node.region_id, node.host_name, node.derp_port
+        );
         if let Some(existing) = self.derp_clients.get(&key) {
             return Ok(Arc::clone(existing.value()));
         }

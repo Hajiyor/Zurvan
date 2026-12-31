@@ -121,16 +121,19 @@ impl UtlsClient {
         }
     }
 
+    #[must_use]
     pub const fn with_insecure(mut self, insecure: bool) -> Self {
         self.insecure = insecure;
         self
     }
 
+    #[must_use]
     pub const fn with_fingerprint(mut self, fingerprint: BrowserProfile) -> Self {
         self.fingerprint = fingerprint;
         self
     }
 
+    #[must_use]
     pub fn with_custom_ca_pem(mut self, ca_pem: Vec<u8>) -> Self {
         self.custom_ca_pem = Some(ca_pem);
         self
@@ -234,7 +237,11 @@ impl UtlsClient {
 
         stream.write_all(&ch_rec).await?;
         stream.flush().await?;
-        tracing::debug!(len = ch_rec.len(), reality = reality.is_some(), "uTLS ClientHello sent");
+        tracing::debug!(
+            len = ch_rec.len(),
+            reality = reality.is_some(),
+            "uTLS ClientHello sent"
+        );
 
         let sh_hs = read_plain_handshake_msg(&mut stream, HS_SERVER_HELLO).await?;
         let sh = parse_server_hello(&sh_hs)?;
@@ -1335,14 +1342,18 @@ async fn read_plain_handshake_msg<S: AsyncRead + Unpin>(
         match hdr[0] {
             TLS_RECORD_HANDSHAKE => {
                 if acc.len().saturating_add(body.len()) > MAX_HS_ACC {
-                    return Err(ZurvanError::Protocol("TLS handshake message too large".into()));
+                    return Err(ZurvanError::Protocol(
+                        "TLS handshake message too large".into(),
+                    ));
                 }
                 acc.extend_from_slice(&body);
             }
             TLS_RECORD_CHANGE_CIPHER_SPEC => {
                 ccs_count += 1;
                 if ccs_count > MAX_CCS {
-                    return Err(ZurvanError::Protocol("too many ChangeCipherSpec records".into()));
+                    return Err(ZurvanError::Protocol(
+                        "too many ChangeCipherSpec records".into(),
+                    ));
                 }
             }
             TLS_RECORD_ALERT => {
@@ -1370,7 +1381,9 @@ async fn read_encrypted_record<S: AsyncRead + Unpin>(
         stream.read_exact(&mut hdr).await?;
         let rlen = usize::from(u16::from_be_bytes([hdr[3], hdr[4]]));
         if rlen > MAX_TLS_PLAINTEXT + 256 {
-            return Err(ZurvanError::Protocol("oversized encrypted TLS record".into()));
+            return Err(ZurvanError::Protocol(
+                "oversized encrypted TLS record".into(),
+            ));
         }
         let mut body = vec![0_u8; rlen];
         stream.read_exact(&mut body).await?;
@@ -1378,7 +1391,9 @@ async fn read_encrypted_record<S: AsyncRead + Unpin>(
             TLS_RECORD_CHANGE_CIPHER_SPEC => {
                 ccs_count += 1;
                 if ccs_count > MAX_CCS {
-                    return Err(ZurvanError::Protocol("too many ChangeCipherSpec records".into()));
+                    return Err(ZurvanError::Protocol(
+                        "too many ChangeCipherSpec records".into(),
+                    ));
                 }
             }
             TLS_RECORD_APP_DATA => return cipher.decrypt_record(hdr, &body),
@@ -1691,9 +1706,12 @@ fn verify_server_cert_chain(
                 .map_err(|e| ZurvanError::Protocol(format!("failed to add CA cert: {e}")))?;
         }
     }
-    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider))
-        .build()
-        .map_err(|e| ZurvanError::Protocol(format!("failed to build WebPkiServerVerifier: {e}")))?;
+    let verifier =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider))
+            .build()
+            .map_err(|e| {
+                ZurvanError::Protocol(format!("failed to build WebPkiServerVerifier: {e}"))
+            })?;
     let sni = ServerName::try_from(server_name.to_owned()).map_err(|e| {
         ZurvanError::InvalidAddress(format!("invalid TLS server name '{server_name}': {e}"))
     })?;

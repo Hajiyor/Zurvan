@@ -12,9 +12,9 @@ use zurvan_net::UdsAddress;
 use zurvan_proto::{
     CSTP_TYPE_DATA, DerpClient, DerpServer, Hysteria1XPlusObfuscator, MasqueCapsule, MieruStream,
     ReversePortal, ReversePortalConfig, TailscaleNodeState, TorOutbound, TorOutboundConfig,
-    build_stun_binding_response, decode_cstp_frame, decode_http3_ip_datagram, decode_masque_capsule,
-    decode_naive_padded_frame, decode_openvpn_data_v2, derive_mieru_key, encode_cstp_frame,
-    encode_http3_ip_datagram, encode_hy1_client_hello, encode_masque_capsule,
+    build_stun_binding_response, decode_cstp_frame, decode_http3_ip_datagram,
+    decode_masque_capsule, decode_naive_padded_frame, decode_openvpn_data_v2, derive_mieru_key,
+    encode_cstp_frame, encode_http3_ip_datagram, encode_hy1_client_hello, encode_masque_capsule,
     encode_naive_padded_frame, encode_openvpn_data_v2, read_reverse_handshake,
     write_reverse_handshake,
 };
@@ -266,7 +266,10 @@ fn section4_5_routing_dns_balancers_sack_nat64() {
     let _dhcp = DhcpResolver::from_resolv_conf(None);
     assert_eq!(RcodeResolver::new(3).rcode, 3);
     let ts_dns = TailscaleDnsResolver::new();
-    ts_dns.set_record("exit.ts.net", vec![IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))]);
+    ts_dns.set_record(
+        "exit.ts.net",
+        vec![IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))],
+    );
     assert_eq!(ts_dns.lookup("exit.ts.net").len(), 1);
 
     let mp = MultiPoolFakeIp::new(vec![

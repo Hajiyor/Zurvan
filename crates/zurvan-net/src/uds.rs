@@ -96,9 +96,9 @@ pub fn bind_uds_listener(addr: &UdsAddress) -> Result<tokio::net::UnixListener> 
 #[cfg(unix)]
 pub async fn connect_uds(addr: &UdsAddress) -> Result<tokio::net::UnixStream> {
     match addr {
-        UdsAddress::Path { path, .. } => {
-            tokio::net::UnixStream::connect(path).await.map_err(ZurvanError::Io)
-        }
+        UdsAddress::Path { path, .. } => tokio::net::UnixStream::connect(path)
+            .await
+            .map_err(ZurvanError::Io),
         #[cfg(any(target_os = "linux", target_os = "android"))]
         UdsAddress::Abstract(name) => {
             use std::os::unix::ffi::OsStrExt as _;

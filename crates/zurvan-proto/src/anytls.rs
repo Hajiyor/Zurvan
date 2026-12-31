@@ -473,10 +473,16 @@ impl zurvan_common::PacketConn for AnyTlsPacketConn {
             let mut stream = self.stream.lock().await;
             let addr_len = usize::from(stream.read_u16().await.map_err(ZurvanError::Io)?);
             let mut addr_bytes = vec![0_u8; addr_len];
-            stream.read_exact(&mut addr_bytes).await.map_err(ZurvanError::Io)?;
+            stream
+                .read_exact(&mut addr_bytes)
+                .await
+                .map_err(ZurvanError::Io)?;
             let payload_len = usize::from(stream.read_u16().await.map_err(ZurvanError::Io)?);
             let mut payload = vec![0_u8; payload_len];
-            stream.read_exact(&mut payload).await.map_err(ZurvanError::Io)?;
+            stream
+                .read_exact(&mut payload)
+                .await
+                .map_err(ZurvanError::Io)?;
             let addr_str = String::from_utf8_lossy(&addr_bytes);
             let addr = if let Ok(sa) = addr_str.parse::<std::net::SocketAddr>() {
                 zurvan_common::Address::from_socket_addr(sa)
@@ -575,10 +581,7 @@ impl AnyTlsOutbound {
     }
 
     #[must_use]
-    pub fn with_dialer(
-        mut self,
-        dialer: std::sync::Arc<dyn zurvan_common::Dialer>,
-    ) -> Self {
+    pub fn with_dialer(mut self, dialer: std::sync::Arc<dyn zurvan_common::Dialer>) -> Self {
         self.dialer = Some(dialer);
         self
     }
@@ -626,8 +629,10 @@ impl zurvan_common::Outbound for AnyTlsOutbound {
                 AnyTlsPaddingScheme::default(),
             )
             .await?;
-            Ok(Box::new(AnyTlsStream::new(tls, 1, AnyTlsPaddingScheme::default()))
-                as zurvan_common::BoxedStream)
+            Ok(
+                Box::new(AnyTlsStream::new(tls, 1, AnyTlsPaddingScheme::default()))
+                    as zurvan_common::BoxedStream,
+            )
         })
     }
 

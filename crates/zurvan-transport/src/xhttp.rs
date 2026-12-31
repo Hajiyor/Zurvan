@@ -1326,16 +1326,15 @@ pub async fn accept_xhttp_h2_with_registry<S: zurvan_common::ProxyStream>(
     let mut first_req = Some((req, respond));
 
     let (session_id, mut dl_respond) = loop {
-        let (cur_req, mut cur_respond) = match first_req.take() {
-            Some(pair) => pair,
-            None => {
-                let Some(next) = server.accept().await else {
-                    return Err(ZurvanError::Closed(
-                        "xhttp h2 connection closed before download stream",
-                    ));
-                };
-                next.map_err(|err| ZurvanError::Protocol(format!("xhttp h2 accept: {err}")))?
-            }
+        let (cur_req, mut cur_respond) = if let Some(pair) = first_req.take() {
+            pair
+        } else {
+            let Some(next) = server.accept().await else {
+                return Err(ZurvanError::Closed(
+                    "xhttp h2 connection closed before download stream",
+                ));
+            };
+            next.map_err(|err| ZurvanError::Protocol(format!("xhttp h2 accept: {err}")))?
         };
         let cur_path = cur_req.uri().path().to_owned();
         if !base.is_empty() && !cur_path.starts_with(&base) {

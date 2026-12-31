@@ -135,7 +135,10 @@ pub extern "C" fn zurvan_start_live(config_utf8: *const c_char, bind_sockets: c_
             return -1;
         }
         if tokio::runtime::Handle::try_current().is_ok() {
-            emit_ffi_log(LOG_LEVEL_ERROR, "zurvan_start_live called re-entrantly on tokio thread");
+            emit_ffi_log(
+                LOG_LEVEL_ERROR,
+                "zurvan_start_live called re-entrantly on tokio thread",
+            );
             return -8;
         }
 
@@ -189,7 +192,10 @@ pub extern "C" fn zurvan_start_live(config_utf8: *const c_char, bind_sockets: c_
                 }
             }
             Err(err) => {
-                emit_ffi_log(LOG_LEVEL_ERROR, &format!("zurvan engine start failed: {err}"));
+                emit_ffi_log(
+                    LOG_LEVEL_ERROR,
+                    &format!("zurvan engine start failed: {err}"),
+                );
                 -6
             }
         }
@@ -205,15 +211,18 @@ pub extern "C" fn zurvan_reload(config_utf8: *const c_char) -> c_int {
             return -1;
         }
         if tokio::runtime::Handle::try_current().is_ok() {
-            emit_ffi_log(LOG_LEVEL_ERROR, "zurvan_reload called re-entrantly on tokio thread");
+            emit_ffi_log(
+                LOG_LEVEL_ERROR,
+                "zurvan_reload called re-entrantly on tokio thread",
+            );
             return -8;
         }
 
         let Ok(cfg_str) = unsafe { CStr::from_ptr(config_utf8) }.to_str() else {
             return -2;
         };
-        let Ok(parsed) =
-            load_from_str(cfg_str, Some(ConfigFormat::Toml)).or_else(|_| load_from_str(cfg_str, None))
+        let Ok(parsed) = load_from_str(cfg_str, Some(ConfigFormat::Toml))
+            .or_else(|_| load_from_str(cfg_str, None))
         else {
             return -3;
         };
@@ -239,7 +248,10 @@ pub extern "C" fn zurvan_reload(config_utf8: *const c_char) -> c_int {
                 0
             }
             Err(err) => {
-                emit_ffi_log(LOG_LEVEL_ERROR, &format!("zurvan engine reload failed: {err}"));
+                emit_ffi_log(
+                    LOG_LEVEL_ERROR,
+                    &format!("zurvan engine reload failed: {err}"),
+                );
                 -7
             }
         }
@@ -407,7 +419,10 @@ pub extern "C" fn zurvan_query_stats() -> *mut c_char {
 pub extern "C" fn zurvan_stop() -> c_int {
     std::panic::catch_unwind(|| {
         if tokio::runtime::Handle::try_current().is_ok() {
-            emit_ffi_log(LOG_LEVEL_ERROR, "zurvan_stop called re-entrantly on tokio thread");
+            emit_ffi_log(
+                LOG_LEVEL_ERROR,
+                "zurvan_stop called re-entrantly on tokio thread",
+            );
             return -8;
         }
         let Ok(_lifecycle_guard) = lifecycle_lock().lock() else {

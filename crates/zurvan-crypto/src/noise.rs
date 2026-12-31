@@ -383,10 +383,9 @@ impl NoiseNkInitiator {
         let mut re = [0_u8; 32];
         re.copy_from_slice(&message[..32]);
         self.symmetric.mix_hash(&re);
-        let ee = self
-            .e
-            .diffie_hellman_checked(&re)
-            .ok_or_else(|| ZurvanError::Protocol("noise NK low-order remote ephemeral key".into()))?;
+        let ee = self.e.diffie_hellman_checked(&re).ok_or_else(|| {
+            ZurvanError::Protocol("noise NK low-order remote ephemeral key".into())
+        })?;
         self.symmetric.mix_key(ee.as_bytes());
         let payload = self.symmetric.decrypt_and_hash(&message[32..])?;
         let (send, recv) = self.symmetric.split();
@@ -449,15 +448,13 @@ impl NoiseIkInitiator {
         let mut re = [0_u8; 32];
         re.copy_from_slice(&message[..32]);
         self.symmetric.mix_hash(&re);
-        let ee = self
-            .e
-            .diffie_hellman_checked(&re)
-            .ok_or_else(|| ZurvanError::Protocol("noise IK low-order remote ephemeral key".into()))?;
+        let ee = self.e.diffie_hellman_checked(&re).ok_or_else(|| {
+            ZurvanError::Protocol("noise IK low-order remote ephemeral key".into())
+        })?;
         self.symmetric.mix_key(ee.as_bytes());
-        let se = self
-            .s
-            .diffie_hellman_checked(&re)
-            .ok_or_else(|| ZurvanError::Protocol("noise IK low-order remote ephemeral key".into()))?;
+        let se = self.s.diffie_hellman_checked(&re).ok_or_else(|| {
+            ZurvanError::Protocol("noise IK low-order remote ephemeral key".into())
+        })?;
         self.symmetric.mix_key(se.as_bytes());
         let payload = self.symmetric.decrypt_and_hash(&message[32..])?;
         let (send, recv) = self.symmetric.split();
@@ -496,10 +493,9 @@ impl NoiseNkResponder {
         let mut re = [0_u8; 32];
         re.copy_from_slice(&message[..32]);
         self.symmetric.mix_hash(&re);
-        let es = self
-            .s
-            .diffie_hellman_checked(&re)
-            .ok_or_else(|| ZurvanError::Protocol("noise NK low-order remote ephemeral key".into()))?;
+        let es = self.s.diffie_hellman_checked(&re).ok_or_else(|| {
+            ZurvanError::Protocol("noise NK low-order remote ephemeral key".into())
+        })?;
         self.symmetric.mix_key(es.as_bytes());
         self.re = Some(re);
         self.symmetric.decrypt_and_hash(&message[32..])
@@ -512,9 +508,9 @@ impl NoiseNkResponder {
         let e = X25519Keypair::generate();
         let e_pub = *e.public_bytes();
         self.symmetric.mix_hash(&e_pub);
-        let ee = e
-            .diffie_hellman_checked(&re)
-            .ok_or_else(|| ZurvanError::Protocol("noise NK low-order remote ephemeral key".into()))?;
+        let ee = e.diffie_hellman_checked(&re).ok_or_else(|| {
+            ZurvanError::Protocol("noise NK low-order remote ephemeral key".into())
+        })?;
         self.symmetric.mix_key(ee.as_bytes());
         let enc_payload = self.symmetric.encrypt_and_hash(payload)?;
         let mut msg = Vec::with_capacity(32 + enc_payload.len());

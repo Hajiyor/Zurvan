@@ -42,7 +42,9 @@ fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8])> {
     } else {
         let count = usize::from(first_len & 0x7f);
         if count == 0 || count > 4 || input.len() < 2 + count {
-            return Err(ZurvanError::Protocol("invalid DER length encoding".to_owned()));
+            return Err(ZurvanError::Protocol(
+                "invalid DER length encoding".to_owned(),
+            ));
         }
         let mut len = 0_usize;
         for &b in &input[2..2 + count] {

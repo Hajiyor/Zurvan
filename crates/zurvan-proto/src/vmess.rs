@@ -21,9 +21,9 @@ use zurvan_tls::{
     parse_short_id_hex,
 };
 use zurvan_transport::{
-    AdaptivePaddingProfile, FragmentedStream, GrpcH2Stream, HttpUpgradeConfig,
-    TcpHttpHeaderConfig, TcpHttpHeaderStream, WsConfig, WsStream, XhttpH2Stream, XhttpMode,
-    default_tcp_fragment, httpupgrade_connect,
+    AdaptivePaddingProfile, FragmentedStream, GrpcH2Stream, HttpUpgradeConfig, TcpHttpHeaderConfig,
+    TcpHttpHeaderStream, WsConfig, WsStream, XhttpH2Stream, XhttpMode, default_tcp_fragment,
+    httpupgrade_connect,
 };
 
 use crate::vless::{VlessSecurity, VlessTransport};
@@ -157,10 +157,7 @@ impl VmessOutbound {
     }
 
     #[must_use]
-    pub fn with_dialer(
-        mut self,
-        dialer: std::sync::Arc<dyn zurvan_common::Dialer>,
-    ) -> Self {
+    pub fn with_dialer(mut self, dialer: std::sync::Arc<dyn zurvan_common::Dialer>) -> Self {
         self.dialer = Some(dialer);
         self
     }
@@ -922,12 +919,30 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VmessClientStream<S> {
 impl<S: ProxyStream> ProxyStream for VmessClientStream<S> {}
 
 const KECCAK_RC: [u64; 24] = [
-    0x0000_0000_0000_0001, 0x0000_0000_0000_8082, 0x8000_0000_0000_808a, 0x8000_0000_8000_8000,
-    0x0000_0000_0000_808b, 0x0000_0000_8000_0001, 0x8000_0000_8000_8081, 0x8000_0000_0000_8009,
-    0x0000_0000_0000_008a, 0x0000_0000_0000_0088, 0x0000_0000_8000_8009, 0x0000_0000_8000_000a,
-    0x0000_0000_8000_808b, 0x8000_0000_0000_008b, 0x8000_0000_0000_8089, 0x8000_0000_0000_8003,
-    0x8000_0000_0000_8002, 0x8000_0000_0000_0080, 0x0000_0000_0000_800a, 0x8000_0000_8000_000a,
-    0x8000_0000_8000_8081, 0x8000_0000_0000_8080, 0x0000_0000_8000_0001, 0x8000_0000_8000_8008,
+    0x0000_0000_0000_0001,
+    0x0000_0000_0000_8082,
+    0x8000_0000_0000_808a,
+    0x8000_0000_8000_8000,
+    0x0000_0000_0000_808b,
+    0x0000_0000_8000_0001,
+    0x8000_0000_8000_8081,
+    0x8000_0000_0000_8009,
+    0x0000_0000_0000_008a,
+    0x0000_0000_0000_0088,
+    0x0000_0000_8000_8009,
+    0x0000_0000_8000_000a,
+    0x0000_0000_8000_808b,
+    0x8000_0000_0000_008b,
+    0x8000_0000_0000_8089,
+    0x8000_0000_0000_8003,
+    0x8000_0000_0000_8002,
+    0x8000_0000_0000_0080,
+    0x0000_0000_0000_800a,
+    0x8000_0000_8000_000a,
+    0x8000_0000_8000_8081,
+    0x8000_0000_0000_8080,
+    0x0000_0000_8000_0001,
+    0x8000_0000_8000_8008,
 ];
 
 const KECCAK_RHO: [u32; 25] = [
@@ -1247,7 +1262,9 @@ pub async fn accept_vmess_aead(
     }
     let hdr_len = usize::from(u16::from_be_bytes([plain_len[0], plain_len[1]]));
     if !(42..=2048).contains(&hdr_len) {
-        return Err(ZurvanError::Protocol("VMess header length out of bounds".into()));
+        return Err(ZurvanError::Protocol(
+            "VMess header length out of bounds".into(),
+        ));
     }
 
     let mut enc_hdr = vec![0_u8; hdr_len + 16];
@@ -1281,7 +1298,9 @@ pub async fn accept_vmess_aead(
         hdr[hdr.len() - 1],
     ]);
     if expected_fnv != wire_fnv {
-        return Err(ZurvanError::Protocol("VMess header checksum mismatch".into()));
+        return Err(ZurvanError::Protocol(
+            "VMess header checksum mismatch".into(),
+        ));
     }
 
     let mut req_iv = [0_u8; 16];
@@ -1306,7 +1325,9 @@ pub async fn accept_vmess_aead(
         }
         0x02 => {
             if hdr.len() < 42 + 4 {
-                return Err(ZurvanError::Protocol("VMess domain header truncated".into()));
+                return Err(ZurvanError::Protocol(
+                    "VMess domain header truncated".into(),
+                ));
             }
             let dlen = usize::from(hdr[41]);
             if hdr.len() < 42 + dlen + 4 {
@@ -1440,7 +1461,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for VmessServerStream<S> {
                 let ct_len = wire_len - pad_len;
                 let cnt = this.rx_count;
                 this.rx_count = this.rx_count.wrapping_add(1);
-                let plain = this.dec_cipher.decrypt(&this.req_iv, cnt, &chunk[..ct_len])?;
+                let plain = this
+                    .dec_cipher
+                    .decrypt(&this.req_iv, cnt, &chunk[..ct_len])?;
                 if plain.is_empty() {
                     this.eof_reached = true;
                     return Poll::Ready(Ok(()));

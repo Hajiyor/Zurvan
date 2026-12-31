@@ -233,17 +233,9 @@ mod tests {
         let srv = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
 
         let syn_opts = build_syn_ack_options(1400, Some(7));
-        let syn = build_tcp_packet_with_options(
-            cli,
-            srv,
-            5000,
-            0,
-            tcp_flags::SYN,
-            65535,
-            &syn_opts,
-            &[],
-        )
-        .unwrap();
+        let syn =
+            build_tcp_packet_with_options(cli, srv, 5000, 0, tcp_flags::SYN, 65535, &syn_opts, &[])
+                .unwrap();
         stack.ingest_packet(&syn).unwrap();
 
         let syn_ack = ch.egress_packets.recv().await.unwrap();
@@ -253,8 +245,16 @@ mod tests {
         assert_eq!(sa.mss, Some(1400));
         assert!(sa.wscale.is_some());
 
-        let ack = build_tcp_packet(cli, srv, 5001, sa.seq.wrapping_add(1), tcp_flags::ACK, 2048, &[])
-            .unwrap();
+        let ack = build_tcp_packet(
+            cli,
+            srv,
+            5001,
+            sa.seq.wrapping_add(1),
+            tcp_flags::ACK,
+            2048,
+            &[],
+        )
+        .unwrap();
         stack.ingest_packet(&ack).unwrap();
 
         let mut stream = ch.tcp_accept.recv().await.unwrap();
@@ -283,7 +283,10 @@ mod tests {
         let src4 = Ipv4Addr::new(192, 0, 2, 10);
         let dst4 = Ipv4Addr::new(198, 51, 100, 20);
         let big = vec![0_u8; usize::from(u16::MAX) + 1];
-        assert!(nat.try_translate_v4_to_v6_header(src4, dst4, PROTO_UDP, 64, &big).is_err());
+        assert!(
+            nat.try_translate_v4_to_v6_header(src4, dst4, PROTO_UDP, 64, &big)
+                .is_err()
+        );
 
         let udp4 = build_udp_packet(
             SocketAddr::new(IpAddr::V4(src4), 12345),
@@ -311,7 +314,8 @@ mod tests {
         assert_eq!(u4.dst, SocketAddr::new(IpAddr::V4(dst4), 53));
         assert_eq!(u4.payload, b"hello");
 
-        let mut icmp4 = build_icmp_echo_reply(IpAddr::V4(src4), IpAddr::V4(dst4), 9, 1, b"ok").unwrap();
+        let mut icmp4 =
+            build_icmp_echo_reply(IpAddr::V4(src4), IpAddr::V4(dst4), 9, 1, b"ok").unwrap();
         icmp4[20] = 8;
         let icmp6 = nat
             .try_translate_v4_to_v6_header(src4, dst4, PROTO_ICMP, 64, &icmp4[20..])
@@ -411,8 +415,17 @@ mod tests {
         let srv: SocketAddr = "10.0.0.2:443".parse().unwrap();
         let oversized_opts = [0x01_u8; 44];
         assert!(
-            build_tcp_packet_with_options(cli, srv, 1, 0, tcp_flags::SYN, 65535, &oversized_opts, &[])
-                .is_err()
+            build_tcp_packet_with_options(
+                cli,
+                srv,
+                1,
+                0,
+                tcp_flags::SYN,
+                65535,
+                &oversized_opts,
+                &[]
+            )
+            .is_err()
         );
     }
 }

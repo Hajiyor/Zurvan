@@ -2,8 +2,8 @@ use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -314,7 +314,10 @@ impl ShadowsocksOutbound {
                 (None, decode_psk(c2022, &config.password)?)
             }
         } else {
-            (None, evp_bytes_to_key(config.password.as_bytes(), method.key_len()))
+            (
+                None,
+                evp_bytes_to_key(config.password.as_bytes(), method.key_len()),
+            )
         };
         Ok(Self {
             config,
@@ -326,10 +329,7 @@ impl ShadowsocksOutbound {
     }
 
     #[must_use]
-    pub fn with_dialer(
-        mut self,
-        dialer: std::sync::Arc<dyn zurvan_common::Dialer>,
-    ) -> Self {
+    pub fn with_dialer(mut self, dialer: std::sync::Arc<dyn zurvan_common::Dialer>) -> Self {
         self.dialer = Some(dialer);
         self
     }
@@ -392,16 +392,14 @@ impl Outbound for ShadowsocksOutbound {
                 } else {
                     Address::from_domain(self.config.server.clone(), self.config.server_port)
                 };
-                let conn = tokio::time::timeout(self.config.connect_timeout, dialer.dial_udp(&dest))
-                    .await
-                    .map_err(|_| ZurvanError::Timeout {
-                        operation: "ss_detour_dial_udp",
-                        duration: self.config.connect_timeout,
-                    })??;
-                SsUdpTransport::Detour {
-                    conn,
-                    server: dest,
-                }
+                let conn =
+                    tokio::time::timeout(self.config.connect_timeout, dialer.dial_udp(&dest))
+                        .await
+                        .map_err(|_| ZurvanError::Timeout {
+                            operation: "ss_detour_dial_udp",
+                            duration: self.config.connect_timeout,
+                        })??;
+                SsUdpTransport::Detour { conn, server: dest }
             } else {
                 let bind_addr = if server_addr.is_ipv6() {
                     std::net::SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
@@ -587,12 +585,8 @@ impl<S: ProxyStream> ShadowsocksTcpStream<S> {
         if let Some(c2022) = method.as_ss2022()
             && let Some(ipsk) = identity_psk
         {
-            let eih = crate::ss2022::Ss2022IdentityTable::encode_eih(
-                c2022,
-                ipsk,
-                master_key,
-                &req_salt,
-            )?;
+            let eih =
+                crate::ss2022::Ss2022IdentityTable::encode_eih(c2022, ipsk, master_key, &req_salt)?;
             init_wire.extend_from_slice(&eih);
         }
 
@@ -759,8 +753,10 @@ impl<S: ProxyStream> ShadowsocksTcpStream<S> {
             let var_hdr = read_aead.open(&var_ct)?;
             let (addr, consumed) = decode_ss_address(&var_hdr)?;
             if consumed + 2 <= var_hdr.len() {
-                let pad_len =
-                    usize::from(u16::from_be_bytes([var_hdr[consumed], var_hdr[consumed + 1]]));
+                let pad_len = usize::from(u16::from_be_bytes([
+                    var_hdr[consumed],
+                    var_hdr[consumed + 1],
+                ]));
                 let payload_start = consumed.saturating_add(2).saturating_add(pad_len);
                 if payload_start < var_hdr.len() {
                     plain_read_buf.extend_from_slice(&var_hdr[payload_start..]);
